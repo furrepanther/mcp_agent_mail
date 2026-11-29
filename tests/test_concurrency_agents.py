@@ -31,6 +31,7 @@ from sqlalchemy import text
 
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.db import ensure_schema, get_session
+from mcp_agent_mail.models import Agent
 
 # ============================================================================
 # Helper functions
@@ -150,7 +151,15 @@ async def setup_agent(client: Client, project_key: str, suffix: str = "") -> str
             "task_description": f"Concurrency test agent {suffix}",
         },
     )
-    return result.data["name"]
+    name = result.data["name"]
+    # These tests exercise concurrent message operations, not first-contact
+    # authorization. Keep their recipients explicitly open; contact approval
+    # behavior has dedicated tests with the production policy enabled.
+    await client.call_tool(
+        "set_contact_policy",
+        {"project_key": project_key, "agent_name": name, "policy": "open"},
+    )
+    return name
 
 
 # ============================================================================
@@ -832,7 +841,7 @@ class TestRaceConditions:
 
     @pytest.mark.asyncio
     async def test_simultaneous_agent_registration_same_name(self, isolated_env):
-        """Multiple clients try to register the same agent name - idempotent."""
+        """Only the first uncredentialed registration creates the identity."""
         await ensure_schema()
         project_key = f"/test/concurrent/agent-register/{random_id()}"
         num_attempts = 10
@@ -841,30 +850,65 @@ class TestRaceConditions:
         async with Client(server) as bootstrap:
             await bootstrap.call_tool("ensure_project", {"human_key": project_key})
 
-        async def register_agent_same_name():
+        async def register_agent_same_name(attempt: int):
             async with Client(server) as client:
                 result = await client.call_tool(
                     "register_agent",
                     {
                         "project_key": project_key,
-                        "program": "test",
+                        "program": f"test-{attempt}",
                         "model": "test",
                         "name": "GreenLake",
-                        "task_description": "simultaneous registration",
+                        "task_description": f"claim-{attempt}",
                     },
                 )
                 return result.data
 
         results = await asyncio.gather(
-            *[register_agent_same_name() for _ in range(num_attempts)],
+            *[register_agent_same_name(i) for i in range(num_attempts)],
             return_exceptions=True,
         )
 
-        for i, r in enumerate(results):
-            assert not isinstance(r, Exception), f"Attempt {i} failed: {r}"
+        successful = [r for r in results if isinstance(r, dict)]
+        rejected = [r for r in results if isinstance(r, Exception)]
+        assert len(successful) == 1, f"Expected exactly one initial registration, got {results!r}"
+        assert len(rejected) == num_attempts - 1
+        assert all(
+            "registration token" in str(error).lower()
+            or "registration_token" in str(error).lower()
+            for error in rejected
+        )
 
-        agent_ids = [r["id"] for r in results if isinstance(r, dict)]
-        assert len(set(agent_ids)) == 1, "All should get the same agent ID"
+        agent_ids = [r["id"] for r in successful]
+        assert len(set(agent_ids)) == 1
+        project_id = await get_project_id(project_key)
+        assert project_id is not None
+        assert await count_agents_in_db(project_id) == 1
+
+        # Losing unauthenticated requests must not overwrite the winner's
+        # profile, while the returned token must still permit its owner to
+        # update that profile later.
+        winning_claim = successful[0]
+        async with get_session() as session:
+            stored = await session.get(Agent, winning_claim["id"])
+            assert stored is not None
+            assert stored.program == winning_claim["program"]
+            assert stored.task_description == winning_claim["task_description"]
+
+        async with Client(server) as owner:
+            updated = await owner.call_tool(
+                "register_agent",
+                {
+                    "project_key": project_key,
+                    "program": "authorized-update",
+                    "model": "test",
+                    "name": "GreenLake",
+                    "task_description": "owner update",
+                    "registration_token": winning_claim["registration_token"],
+                },
+            )
+        assert updated.data["program"] == "authorized-update"
+        assert updated.data["task_description"] == "owner update"
 
     @pytest.mark.asyncio
     async def test_simultaneous_mark_read(self, isolated_env):

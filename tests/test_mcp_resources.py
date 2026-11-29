@@ -22,8 +22,6 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from urllib.parse import quote
-
 import pytest
 from fastmcp import Client
 
@@ -172,6 +170,15 @@ async def test_agents_resource_shows_unread_count(isolated_env):
             {"project_key": "AgentsUnread", "program": "test", "model": "test"},
         )
         receiver_name = receiver_result.data["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "AgentsUnread",
+                "agent_name": receiver_name,
+                "policy": "open",
+                "registration_token": receiver_result.data["registration_token"],
+            },
+        )
 
         # Send messages to receiver
         for i in range(3):
@@ -336,6 +343,15 @@ async def test_outbox_resource_returns_sent_messages(isolated_env):
             {"project_key": "OutboxRes", "program": "test", "model": "test"},
         )
         receiver_name = receiver_result.data["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "OutboxRes",
+                "agent_name": receiver_name,
+                "policy": "open",
+                "registration_token": receiver_result.data["registration_token"],
+            },
+        )
 
         # Send message
         await client.call_tool(
@@ -381,6 +397,15 @@ async def test_outbox_resource_with_limit(isolated_env):
             {"project_key": "OutboxLimit", "program": "test", "model": "test"},
         )
         receiver_name = receiver_result.data["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "OutboxLimit",
+                "agent_name": receiver_name,
+                "policy": "open",
+                "registration_token": receiver_result.data["registration_token"],
+            },
+        )
 
         # Send multiple messages
         for i in range(5):
@@ -581,17 +606,35 @@ async def test_thread_resource_only_returns_visible_messages(isolated_env):
         )
 
     async with Client(server) as outsider_client:
+        await outsider_client.call_tool(
+            "whois",
+            {
+                "project_key": "ThreadPrivate",
+                "agent_name": "PurpleBear",
+                "registration_token": purple_token,
+                "include_recent_commits": False,
+            },
+        )
         outsider_blocks = await outsider_client.read_resource(
             "resource://thread/THREAD-PRIVATE-1"
-            f"?project=ThreadPrivate&agent=PurpleBear&agent_token={quote(purple_token)}&include_bodies=true"
+            "?project=ThreadPrivate&include_bodies=true"
         )
         outsider_data = parse_resource_json(outsider_blocks)
         assert outsider_data["messages"] == []
 
     async with Client(server) as bcc_client:
+        await bcc_client.call_tool(
+            "whois",
+            {
+                "project_key": "ThreadPrivate",
+                "agent_name": "BlueLake",
+                "registration_token": blue_token,
+                "include_recent_commits": False,
+            },
+        )
         bcc_blocks = await bcc_client.read_resource(
             "resource://thread/THREAD-PRIVATE-1"
-            f"?project=ThreadPrivate&agent=BlueLake&agent_token={quote(blue_token)}&include_bodies=true"
+            "?project=ThreadPrivate&include_bodies=true"
         )
         bcc_data = parse_resource_json(bcc_blocks)
         assert len(bcc_data["messages"]) == 1
@@ -783,8 +826,8 @@ async def test_inbox_resource_requires_project(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_outbox_resource_requires_project(isolated_env):
-    """Outbox resource requires project parameter."""
+async def test_outbox_resource_requires_project(isolated_env, caplog):
+    """Outbox auto-detects a unique project and rejects ambiguous names."""
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/outboxreq"})
@@ -793,9 +836,36 @@ async def test_outbox_resource_requires_project(isolated_env):
             {"project_key": "OutboxReq", "program": "test", "model": "test"},
         )
         agent_name = agent_result.data["name"]
+        agent_token = agent_result.data["registration_token"]
 
-        try:
+        await client.call_tool(
+            "whois",
+            {
+                "project_key": "OutboxReq",
+                "agent_name": agent_name,
+                "registration_token": agent_token,
+                "include_recent_commits": False,
+            },
+        )
+        blocks = await client.read_resource(f"resource://outbox/{agent_name}")
+        payload = json.loads(blocks[0].text)
+        assert payload["project"] == "/outboxreq"
+
+        second_project = await client.call_tool("ensure_project", {"human_key": "/outboxreq-second"})
+        await client.call_tool(
+            "register_agent",
+            {
+                "project_key": second_project.data["slug"],
+                "program": "test",
+                "model": "test",
+                "name": agent_name,
+            },
+        )
+        with pytest.raises(Exception, match="project parameter is required"):
             await client.read_resource(f"resource://outbox/{agent_name}")
-            pytest.fail("Should require project parameter")
-        except Exception as e:
-            assert "project" in str(e).lower()
+
+    assert not any(
+        record.name.startswith("sqlalchemy.pool.impl.AsyncAdaptedQueuePool")
+        and "Exception closing connection" in record.getMessage()
+        for record in caplog.records
+    ), "MCP cancellation must not interrupt async SQLite connection disposal"

@@ -4,7 +4,10 @@ import pytest
 
 from mcp_agent_mail.bridge_identity import (
     BridgeIdentityError,
+    canonical_project_for_host,
     configured_contract,
+    is_legacy_identity,
+    is_transport_mailbox_identity,
     validate_local_identity,
     validate_peer_identity,
     validate_remote_recipient,
@@ -36,8 +39,26 @@ def test_host_guessing_is_rejected(monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("host_key", "project_key"),
+    [
+        ("Datacube", "/home/Antigravity"),
+        ("DatacubeWSL", "/home/Antigravity"),
+        ("Primus", "/home/antigravity"),
+        ("PrimusWSL", "/home/antigravity"),
+    ],
+)
+def test_bare_bridge_recipient_uses_canonical_host_project(host_key, project_key):
+    assert canonical_project_for_host(host_key) == project_key
+
+
+def test_unknown_bridge_host_has_no_default_project():
+    with pytest.raises(BridgeIdentityError, match="no canonical bridge project mapping"):
+        canonical_project_for_host("Windows")
+
+
+@pytest.mark.parametrize(
     "bad_agent",
-    ["SwiftCat", "TealCove", "AmberGrove", "GreenStone", "mister-fixit"],
+    ["SwiftCat", "AmberGrove", "GreenStone", "mister-fixit", "TealCove"],
 )
 def test_retired_identity_is_rejected_on_both_directions(bad_agent, monkeypatch):
     monkeypatch.setenv("AGENT_MAIL_HOST_KEY", "Datacube")
@@ -45,6 +66,11 @@ def test_retired_identity_is_rejected_on_both_directions(bad_agent, monkeypatch)
         validate_local_identity(bad_agent)
     with pytest.raises(BridgeIdentityError):
         validate_remote_recipient("Primus", bad_agent)
+
+
+def test_tealcove_is_retired_not_a_transport_identity():
+    assert is_transport_mailbox_identity("TealCove") is False
+    assert is_legacy_identity("TealCove") is True
 
 
 def test_wrong_peer_identity_and_host_are_rejected(monkeypatch):

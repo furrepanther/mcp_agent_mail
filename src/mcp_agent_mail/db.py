@@ -763,7 +763,7 @@ def _apply_add_column_migration(connection: Any, migration_sql: str) -> None:
         raise
 
 
-def _setup_fts(connection: Any) -> None:
+def _setup_fts_tables(connection: Any) -> None:
     connection.exec_driver_sql(
         "CREATE VIRTUAL TABLE IF NOT EXISTS fts_messages USING fts5(message_id UNINDEXED, subject, body)"
     )
@@ -797,6 +797,10 @@ def _setup_fts(connection: Any) -> None:
         END;
         """
     )
+
+
+def _setup_fts(connection: Any) -> None:
+    _setup_fts_tables(connection)
     # Additional performance indexes for common access patterns
     connection.exec_driver_sql(
         "CREATE INDEX IF NOT EXISTS idx_messages_created_ts ON messages(created_ts)"
@@ -972,6 +976,25 @@ def _setup_fts(connection: Any) -> None:
         END;
         """
     )
+
+
+def _rebuild_fts_search_index(connection: Any) -> None:
+    _setup_fts_tables(connection)
+    connection.exec_driver_sql("DELETE FROM fts_messages")
+    connection.exec_driver_sql(
+        """
+        INSERT INTO fts_messages(rowid, message_id, subject, body)
+        SELECT id, id, subject, body_md FROM messages
+        """
+    )
+
+
+async def rebuild_fts_search_index(settings: Settings | None = None) -> None:
+    """Recreate and repopulate FTS5 on the current engine without disposing it."""
+    await ensure_schema(settings)
+    engine = get_engine()
+    async with engine.begin() as connection:
+        await connection.run_sync(_rebuild_fts_search_index)
 
 
 def get_database_path(settings: Settings | None = None) -> Path | None:

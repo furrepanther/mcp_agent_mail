@@ -16,7 +16,6 @@ import tempfile
 import threading
 import time
 import warnings
-import webbrowser
 from contextlib import nullcontext, suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
@@ -44,7 +43,7 @@ from sqlalchemy import (
 from sqlalchemy.engine import make_url
 from sqlalchemy.sql import ColumnElement
 
-from .app import _sanitize_fts_query, build_mcp_server
+from .app import _public_peer_dict, _sanitize_fts_query, _upsert_bridge_peer_record, build_mcp_server
 from .config import get_settings
 from .db import ensure_schema, get_immediate_session, get_session, reset_database_state
 from .guard import install_guard as install_guard_script, uninstall_guard as uninstall_guard_script
@@ -1678,8 +1677,10 @@ def share_preview(
     console.print("[dim]Commands: press 'r' to force refresh, 'd' to deploy now, 'q' to stop.[/]")
 
     if open_browser:
-        with suppress(Exception):
-            webbrowser.open(f"http://{actual_host}:{actual_port}/viewer/")
+        console.print(
+            "[yellow]Automatic browser launch is disabled; open "
+            f"http://{actual_host}:{actual_port}/viewer/ manually if needed.[/]"
+        )
 
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -2456,6 +2457,10 @@ def archive_restore_state(
                 console.print(f"  • {op}")
             if not typer.confirm("Proceed with restore?", default=False):
                 raise typer.Exit(code=1)
+        # A restore replaces the SQLite file in place. Dispose the process-local
+        # engine first so later MCP calls cannot keep reading the pre-restore
+        # inode through a pooled connection.
+        reset_database_state()
         backup_paths: list[Path] = []
         if database_path.exists():
             db_backup = _next_backup_path(database_path, timestamp)
@@ -3627,6 +3632,39 @@ def _call_local_agent_mail_tool(api_url: str, tool_name: str, arguments: dict[st
     )
     response.raise_for_status()
     return _parse_bridge_mcp_response(response.text)
+
+
+def _scoped_bridge_peer_token(host_key: str) -> tuple[str, str]:
+    normalized = "".join(character if character.isalnum() else "_" for character in host_key.strip()).strip("_")
+    env_name = f"AGENT_MAIL_BRIDGE_PEER_TOKEN_{normalized.upper()}"
+    return env_name, os.getenv(env_name, "").strip()
+
+
+@mail_app.command("bridge-configure-peer")
+def mail_bridge_configure_peer(
+    host_key: Annotated[str, typer.Option("--host", help="Trusted remote bridge host key.")],
+    api_url: Annotated[str, typer.Option("--api-url", help="Peer loopback/tunnel API URL.")],
+    project_key: Annotated[str, typer.Option("--project-key", help="Peer project key for default routing.")],
+    protocol_version: Annotated[
+        int,
+        typer.Option("--protocol-version", help="Bridge protocol version (0 legacy or 1 attested)."),
+    ] = 1,
+) -> None:
+    """Idempotently configure a trusted peer using its host-scoped token environment variable."""
+    token_env_name, auth_token = _scoped_bridge_peer_token(host_key)
+    if not auth_token:
+        raise typer.BadParameter(f"missing required host-scoped token environment variable: {token_env_name}")
+    peer = _run_async(
+        _upsert_bridge_peer_record(
+            host_key=host_key,
+            api_url=api_url,
+            project_key=project_key,
+            auth_token=auth_token,
+            enabled=True,
+            bridge_protocol_version=protocol_version,
+        )
+    )
+    console.print_json(data=_public_peer_dict(peer))
 
 
 @mail_app.command("bridge-flush")

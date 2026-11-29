@@ -211,7 +211,6 @@ class Settings:
     # Contacts/links
     contact_enforcement_enabled: bool
     contact_auto_ttl_seconds: int
-    contact_auto_retry_enabled: bool
     # Logging
     log_rich_enabled: bool
     log_level: str
@@ -250,10 +249,8 @@ class Settings:
     # - always_auto: ignore any provided name and always auto-generate
     agent_name_enforcement_mode: str
     # Messaging ergonomics
-    # When true, attempt to register missing local recipients during send_message
-    messaging_auto_register_recipients: bool
-    # When true, attempt a contact handshake automatically if delivery is blocked
-    messaging_auto_handshake_on_block: bool
+    # When true, create an approval request if send_message is blocked; never auto-approve.
+    messaging_auto_contact_request_on_block: bool
     # Window-based agent identity
     # UUID read from MCP_AGENT_MAIL_WINDOW_ID env var (empty string = not set)
     window_identity_uuid: str
@@ -457,7 +454,6 @@ def get_settings() -> Settings:
         log_include_trace=_bool(_decouple_config("LOG_INCLUDE_TRACE", default="false"), default=False),
         contact_enforcement_enabled=_bool(_decouple_config("CONTACT_ENFORCEMENT_ENABLED", default="true"), default=True),
         contact_auto_ttl_seconds=_int(_decouple_config("CONTACT_AUTO_TTL_SECONDS", default="86400"), default=86400),
-        contact_auto_retry_enabled=_bool(_decouple_config("CONTACT_AUTO_RETRY_ENABLED", default="true"), default=True),
         log_json_enabled=_bool(_decouple_config("LOG_JSON_ENABLED", default="false"), default=False),
         output_format_default=_decouple_config("MCP_AGENT_MAIL_OUTPUT_FORMAT", default="").strip().lower(),
         toon_default_format=_decouple_config("TOON_DEFAULT_FORMAT", default="").strip().lower(),
@@ -484,8 +480,13 @@ def get_settings() -> Settings:
             default="demo,test*,testproj*,testproject,backendproj*,frontendproj*",
         ),
         agent_name_enforcement_mode=_agent_name_mode(_decouple_config("AGENT_NAME_ENFORCEMENT_MODE", default="coerce")),
-        messaging_auto_register_recipients=_bool(_decouple_config("MESSAGING_AUTO_REGISTER_RECIPIENTS", default="false"), default=False),
-        messaging_auto_handshake_on_block=_bool(_decouple_config("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", default="true"), default=True),
+        messaging_auto_contact_request_on_block=_bool(
+            _decouple_config(
+                "MESSAGING_AUTO_CONTACT_REQUEST_ON_BLOCK",
+                default=_decouple_config("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", default="true"),
+            ),
+            default=True,
+        ),
         window_identity_uuid=_decouple_config("MCP_AGENT_MAIL_WINDOW_ID", default="").strip(),
         window_identity_ttl_days=_int(_decouple_config("MCP_AGENT_MAIL_WINDOW_TTL_DAYS", default="30"), default=30),
         memory_fabric_mirror_enabled=_bool(_decouple_config("MEMORY_FABRIC_MIRROR_ENABLED", default="false"), default=False),

@@ -15,6 +15,13 @@
           "payload": {
             "ack_required": false,
             "attachments": [],
+            "attestation": {
+              "body_sha256": "fc862945fff79c3ea3a8527b06da09f791c6c33cc38ca4ae74152c6f38f05e46",
+              "revision": 1,
+              "status": "attested",
+              "supersedes_message_id": null,
+              "version": 1
+            },
             "bcc": [],
             "body_md": "approved path",
             "cc": [],
@@ -22,21 +29,34 @@
             "from": "BlueLake",
             "id": 6,
             "importance": "normal",
+            "notification_delivery": {
+              "alerts": [],
+              "blocked": 0,
+              "debounced": 0,
+              "delivered": 0,
+              "failed": 0,
+              "processed": 0,
+              "results": [],
+              "retry": 0,
+              "superseded": 0
+            },
             "project_id": 2,
             "sender_id": 7,
             "subject": "Cross Project",
             "thread_id": null,
             "to": [
               "PurpleBear"
-            ]
+            ],
+            "topic": null
           },
           "project": "/beta"
         }
-      ]
+      ],
+      "verified_sender": true
     },
     "denied_error": {
       "error_type": "ToolError",
-      "message": "Error calling tool 'send_message': Unable to send message \u2014 external recipients missing approved contact links: JadePond @ /beta; Use resource://agents/alpha to list registered agents or register new identities."
+      "message": "Error calling tool 'send_message': Unable to send message \u2014 external recipients missing approved contact links: JadePond @ /beta; Use resource://agents/alpha to verify recipient names. Register missing identities explicitly; request contact approval for existing recipients."
     },
     "deny_contact": {
       "approved": false,
@@ -144,7 +164,7 @@
         "stale": false,
         "stale_reasons": [
           "agent_inactive>1800s",
-          "no_recent_mail_activity>900s",
+          "mail_activity_recent",
           "path_pattern_unmatched"
         ]
       },
@@ -332,45 +352,15 @@
   "inbox_outbox": {
     "fetch_inbox": [
       {
-        "ack_required": true,
-        "attachments": [
-          {
-            "media_type": "image/png",
-            "type": "inline"
-          },
-          {
-            "bytes": 68,
-            "data_base64": "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoEAAQAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=",
-            "height": 4,
-            "media_type": "image/webp",
-            "sha1": "9fa5713ea2cb17dc17e8473b45a4bbcb2d17670f",
-            "type": "inline",
-            "width": 4
-          },
-          {
-            "bytes": 116,
-            "data_base64": "UklGRmwAAABXRUJQVlA4IGAAAAAwBwCdASqAAIAAPm02mUmkIyKhIIgAgA2JaW7hdJlwH4AfgAABPbYi8yr89sReIKjntiLxBUc9sReIKjntiLxBT0AA/v3xB//+0shCuv+g1//9ehwuyvxCYaOpSAAAAAA=",
-            "height": 128,
-            "media_type": "image/webp",
-            "sha1": "21dad3ecf5af553fe9b26dadeaca22f9ba64b8d5",
-            "type": "inline",
-            "width": 128
-          }
-        ],
-        "body_md": "Launch kickoff\n\n![inline](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=)\n",
-        "created_ts": "2025-01-01T00:03:21+00:00",
-        "from": "BlueLake",
-        "id": 1,
-        "importance": "normal",
-        "kind": "to",
-        "project_id": 1,
-        "sender_id": 1,
-        "subject": "Launch Plan",
-        "thread_id": "THREAD-1"
-      },
-      {
         "ack_required": false,
         "attachments": [],
+        "attestation": {
+          "body_sha256": "8a05d14b3a6c3152b9931f7f6c6dacb4341b14b47076e38085d1fc7ffe051095",
+          "revision": 1,
+          "status": "attested",
+          "supersedes_message_id": null,
+          "version": 1
+        },
         "body_md": "Follow up details",
         "created_ts": "2025-01-01T00:03:22+00:00",
         "from": "BlueLake",
@@ -380,10 +370,11 @@
         "project_id": 1,
         "sender_id": 1,
         "subject": "Follow Up",
-        "thread_id": "THREAD-1"
+        "thread_id": "THREAD-1",
+        "topic": null
       }
     ],
-    "fetch_inbox_since": "2025-01-01T00:03:21",
+    "fetch_inbox_since": "2025-01-01T00:03:21+00:00",
     "mailbox": {
       "agent": "RedStone",
       "count": 2,
@@ -414,6 +405,13 @@
               "width": 128
             }
           ],
+          "attestation": {
+            "body_sha256": "3392c346c694cf58464180c702d1cb4ec350829dabbb1f2d29ccd697701f5a7c",
+            "revision": 1,
+            "status": "attested",
+            "supersedes_message_id": null,
+            "version": 1
+          },
           "commit": {
             "hexsha": "<commit_hexsha>",
             "summary": "\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550 \u2705 MCP TOOL CALL COMPLETED \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557"
@@ -426,11 +424,19 @@
           "project_id": 1,
           "sender_id": 1,
           "subject": "Launch Plan",
-          "thread_id": "THREAD-1"
+          "thread_id": "THREAD-1",
+          "topic": null
         },
         {
           "ack_required": false,
           "attachments": [],
+          "attestation": {
+            "body_sha256": "8a05d14b3a6c3152b9931f7f6c6dacb4341b14b47076e38085d1fc7ffe051095",
+            "revision": 1,
+            "status": "attested",
+            "supersedes_message_id": null,
+            "version": 1
+          },
           "commit": {
             "hexsha": "<commit_hexsha>",
             "summary": "\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550 \u2705 MCP TOOL CALL COMPLETED \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557"
@@ -443,7 +449,8 @@
           "project_id": 1,
           "sender_id": 1,
           "subject": "Follow Up",
-          "thread_id": "THREAD-1"
+          "thread_id": "THREAD-1",
+          "topic": null
         }
       ],
       "project": "/alpha"
@@ -478,12 +485,43 @@
               "width": 128
             }
           ],
+          "attestation": {
+            "body_sha256": "3392c346c694cf58464180c702d1cb4ec350829dabbb1f2d29ccd697701f5a7c",
+            "revision": 1,
+            "status": "attested",
+            "supersedes_message_id": null,
+            "version": 1
+          },
           "bcc": [
             "StormyCanyon"
           ],
           "cc": [
             "GreenCastle"
           ],
+          "commit": {
+            "authored_ts": "<commit_authored_ts>",
+            "deletions": 0,
+            "diff_summary": {
+              "excerpt": [
+                "+---json",
+                "+{",
+                "+  \"ack_required\": true,",
+                "+  \"attachments\": [",
+                "+    {",
+                "+      \"media_type\": \"image/png\",",
+                "+      \"type\": \"inline\"",
+                "+    },",
+                "+    {",
+                "+      \"bytes\": 68,",
+                "+      \"data_base64\": \"UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoEAAQAAUAmJaACdLoB+AADsAD+8ut//NgVzXPv9//S4P0uD9Lg/9KQAAA=\",",
+                "+      \"height\": 4,"
+              ],
+              "hunks": 1
+            },
+            "hexsha": "<commit_hexsha>",
+            "insertions": 57,
+            "summary": "\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550 \u2705 MCP TOOL CALL COMPLETED \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557"
+          },
           "created_ts": "2025-01-01T00:03:21+00:00",
           "from": "BlueLake",
           "id": 1,
@@ -494,13 +532,45 @@
           "thread_id": "THREAD-1",
           "to": [
             "RedStone"
-          ]
+          ],
+          "topic": null
         },
         {
           "ack_required": false,
           "attachments": [],
+          "attestation": {
+            "body_sha256": "8a05d14b3a6c3152b9931f7f6c6dacb4341b14b47076e38085d1fc7ffe051095",
+            "revision": 1,
+            "status": "attested",
+            "supersedes_message_id": null,
+            "version": 1
+          },
           "bcc": [],
           "cc": [],
+          "commit": {
+            "authored_ts": "<commit_authored_ts>",
+            "deletions": 0,
+            "diff_summary": {
+              "excerpt": [
+                "+---json",
+                "+{",
+                "+  \"ack_required\": false,",
+                "+  \"attachments\": [],",
+                "+  \"attestation\": {",
+                "+    \"body_sha256\": \"8a05d14b3a6c3152b9931f7f6c6dacb4341b14b47076e38085d1fc7ffe051095\",",
+                "+    \"revision\": 1,",
+                "+    \"status\": \"attested\",",
+                "+    \"supersedes_message_id\": null,",
+                "+    \"version\": 1",
+                "+  },",
+                "+  \"bcc\": [],"
+              ],
+              "hunks": 1
+            },
+            "hexsha": "<commit_hexsha>",
+            "insertions": 28,
+            "summary": "\u2554\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550 \u2705 MCP TOOL CALL COMPLETED \u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2550\u2557"
+          },
           "created_ts": "2025-01-01T00:03:22+00:00",
           "from": "BlueLake",
           "id": 2,
@@ -511,7 +581,8 @@
           "thread_id": "THREAD-1",
           "to": [
             "RedStone"
-          ]
+          ],
+          "topic": null
         }
       ],
       "project": "/alpha"
@@ -521,6 +592,13 @@
     "beta_message": {
       "ack_required": false,
       "attachments": [],
+      "attestation": {
+        "body_sha256": "521470e2a02f6cbd9668eead198a34b6e1f8af9ed42f2ad146b8fb9d3ddbeb9e",
+        "revision": 1,
+        "status": "attested",
+        "supersedes_message_id": null,
+        "version": 1
+      },
       "body_md": "beta side",
       "created_ts": "2025-01-01T00:03:23+00:00",
       "from": "PurpleBear",
@@ -529,11 +607,19 @@
       "project_id": 2,
       "sender_id": 5,
       "subject": "Beta Hello",
-      "thread_id": "THREAD-1"
+      "thread_id": "THREAD-1",
+      "topic": null
     },
     "followup": {
       "ack_required": false,
       "attachments": [],
+      "attestation": {
+        "body_sha256": "8a05d14b3a6c3152b9931f7f6c6dacb4341b14b47076e38085d1fc7ffe051095",
+        "revision": 1,
+        "status": "attested",
+        "supersedes_message_id": null,
+        "version": 1
+      },
       "body_md": "Follow up details",
       "created_ts": "2025-01-01T00:03:22+00:00",
       "from": "BlueLake",
@@ -542,7 +628,8 @@
       "project_id": 1,
       "sender_id": 1,
       "subject": "Follow Up",
-      "thread_id": "THREAD-1"
+      "thread_id": "THREAD-1",
+      "topic": null
     },
     "message": {
       "ack_required": true,
@@ -570,6 +657,13 @@
           "width": 128
         }
       ],
+      "attestation": {
+        "body_sha256": "3392c346c694cf58464180c702d1cb4ec350829dabbb1f2d29ccd697701f5a7c",
+        "revision": 1,
+        "status": "attested",
+        "supersedes_message_id": null,
+        "version": 1
+      },
       "body_md": "Launch kickoff\n\n![inline](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=)\n",
       "created_ts": "2025-01-01T00:03:21+00:00",
       "from": "BlueLake",
@@ -578,7 +672,8 @@
       "project_id": 1,
       "sender_id": 1,
       "subject": "Launch Plan",
-      "thread_id": "THREAD-1"
+      "thread_id": "THREAD-1",
+      "topic": null
     }
   },
   "product_bus": {
@@ -586,6 +681,13 @@
       {
         "ack_required": false,
         "attachments": [],
+        "attestation": {
+          "body_sha256": "521470e2a02f6cbd9668eead198a34b6e1f8af9ed42f2ad146b8fb9d3ddbeb9e",
+          "revision": 1,
+          "status": "attested",
+          "supersedes_message_id": null,
+          "version": 1
+        },
         "body_md": "beta side",
         "created_ts": "2025-01-01T00:03:23+00:00",
         "from": "PurpleBear",
@@ -595,7 +697,8 @@
         "project_id": 2,
         "sender_id": 5,
         "subject": "Beta Hello",
-        "thread_id": "THREAD-1"
+        "thread_id": "THREAD-1",
+        "topic": null
       }
     ],
     "link_alpha": {
@@ -687,6 +790,17 @@
     }
   },
   "search": {
+    "fts_recovery": {
+      "has_snippet_block": true,
+      "hits_badge_count": 0,
+      "mark_count": 1,
+      "subject_count": 17,
+      "subjects_sample": [
+        "Multiple AI Assistants",
+        "Coordinate & Communicate",
+        "Prevent Conflicts"
+      ]
+    },
     "http_fts": {
       "has_snippet_block": true,
       "hits_badge_count": 0,
@@ -752,13 +866,13 @@
       }
     },
     "preview_status": {
-      "files_indexed": 24,
-      "last_modified_iso": "2024-08-30T06:40:22+00:00",
-      "last_modified_ns": 1725000022000000000,
+      "files_indexed": 23,
+      "last_modified_iso": "2024-08-30T06:40:21+00:00",
+      "last_modified_ns": 1725000021000000000,
       "manifest_iso": "2024-08-30T06:40:06+00:00",
       "manifest_ns": 1725000006000000000,
       "manual_token": 0,
-      "signature": "c59d7b3c965d2d4edc9bcaa24ddc4d10f7d1cdc4fdb32912e3b1d6dfcaef0085"
+      "signature": "<bundle_signature>"
     },
     "scrub_summary": {
       "ack_flags_cleared": 6,
@@ -767,6 +881,7 @@
       "agents_total": 8,
       "attachments_cleared": 0,
       "attachments_sanitized": 0,
+      "attested_body_digests_refreshed": 0,
       "bodies_redacted": 0,
       "file_reservations_removed": 5,
       "preset": "standard",

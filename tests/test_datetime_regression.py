@@ -365,6 +365,11 @@ async def test_message_recipient_timestamp_updates(isolated_env):
         )
         receiver_name = receiver_result.data["name"]
 
+        await client.call_tool(
+            "set_contact_policy",
+            {"project_key": "/test/msg", "agent_name": receiver_name, "policy": "open"},
+        )
+
         # Send message
         send_result = await client.call_tool(
             "send_message",

@@ -161,6 +161,7 @@ class ScrubSummary:
     attachments_sanitized: int
     bodies_redacted: int
     attachments_cleared: int
+    attested_body_digests_refreshed: int
 
 
 @dataclass(slots=True, frozen=True)
@@ -816,7 +817,14 @@ def scrub_snapshot(
     preset: str = "standard",
     export_salt: Optional[bytes] = None,
 ) -> ScrubSummary:
-    """Apply in-place redactions to the snapshot and return a summary."""
+    """Apply in-place redactions to a detached snapshot and return a summary.
+
+    Snapshot scrubbing is a derived export transform. If the snapshot carries
+    the append-only message trigger, temporarily remove that trigger only in
+    the snapshot's transaction, refresh body digests for changed attested rows,
+    and restore the exact trigger definition before commit. The source database
+    is never opened by this function.
+    """
 
     preset_key = _normalize_scrub_preset(preset)
     preset_opts = SCRUB_PRESETS[preset_key]
@@ -833,6 +841,18 @@ def scrub_snapshot(
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN IMMEDIATE")
+        attestation_trigger = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+            ("messages_attested_immutable",),
+        ).fetchone()
+        attestation_trigger_sql = (
+            str(attestation_trigger["sql"])
+            if attestation_trigger is not None and attestation_trigger["sql"]
+            else None
+        )
+        if attestation_trigger_sql:
+            conn.execute("DROP TRIGGER messages_attested_immutable")
 
         # Agent names are already meaningless pseudonyms in our system.
         # Do not rewrite or scrub agent names.
@@ -867,11 +887,34 @@ def scrub_snapshot(
 
         secrets_replaced = 0
         attachments_sanitized = 0
+        attested_body_digests_refreshed = 0
 
-        message_rows = conn.execute("SELECT id, subject, body_md, attachments FROM messages").fetchall()
+        message_columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+        }
+        attestation_version_column = (
+            "attestation_version" if "attestation_version" in message_columns else "0"
+        )
+        body_digest_column = "body_sha256" if "body_sha256" in message_columns else "NULL"
+        message_rows = conn.execute(
+            "SELECT id, subject, body_md, attachments, "
+            f"{attestation_version_column} AS attestation_version, "
+            f"{body_digest_column} AS body_sha256 FROM messages"
+        ).fetchall()
         for msg in message_rows:
             subject_original = msg["subject"] or ""
             body_original = msg["body_md"] or ""
+            attestation_version = int(msg["attestation_version"] or 0)
+            if attestation_version >= 1:
+                if "body_sha256" not in message_columns:
+                    raise ShareExportError(
+                        f"Attested message {msg['id']} has no body digest column; refusing to scrub an invalid snapshot."
+                    )
+                source_digest = hashlib.sha256(body_original.encode("utf-8")).hexdigest()
+                if msg["body_sha256"] != source_digest:
+                    raise ShareExportError(
+                        f"Attested message {msg['id']} body digest does not match snapshot content; refusing export scrub."
+                    )
             if scrub_secrets:
                 subject, subj_replacements = _scrub_text(subject_original)
                 body, body_replacements = _scrub_text(body_original)
@@ -927,14 +970,25 @@ def scrub_snapshot(
                 body = preset_opts.get("body_placeholder") or "[Message body redacted]"
                 if msg["body_md"] != body:
                     bodies_redacted += 1
-                    conn.execute("UPDATE messages SET body_md = ? WHERE id = ?", (body, msg["id"]))
-            elif body != msg["body_md"]:
+            if body != msg["body_md"]:
                 conn.execute("UPDATE messages SET body_md = ? WHERE id = ?", (body, msg["id"]))
+                if attestation_version >= 1:
+                    body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+                    conn.execute(
+                        "UPDATE messages SET body_sha256 = ? WHERE id = ?",
+                        (body_digest, msg["id"]),
+                    )
+                    attested_body_digests_refreshed += 1
             secrets_replaced += attachment_replacements
             if attachments_updated or attachment_replacements or attachment_keys_removed:
                 attachments_sanitized += 1
 
+        if attestation_trigger_sql:
+            conn.execute(attestation_trigger_sql)
         conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -951,6 +1005,7 @@ def scrub_snapshot(
         attachments_sanitized=attachments_sanitized,
         bodies_redacted=bodies_redacted,
         attachments_cleared=attachments_cleared,
+        attested_body_digests_refreshed=attested_body_digests_refreshed,
     )
 
 

@@ -55,10 +55,11 @@ def _get_list(result):
 # ============================================================================
 
 
-async def _setup_project_with_agents(client, project_key: str, count: int) -> list[str]:
-    """Register `count` agents in the project and return their names."""
+async def _setup_project_with_agents(client, project_key: str, count: int, *, with_tokens: bool = False):
+    """Register `count` agents and return names, optionally with registration tokens."""
     await client.call_tool("ensure_project", {"human_key": project_key})
     names = []
+    tokens = {}
     for i in range(count):
         result = await client.call_tool(
             "register_agent",
@@ -71,7 +72,17 @@ async def _setup_project_with_agents(client, project_key: str, count: int) -> li
         )
         data = _get_data(result)
         names.append(data["name"])
-    return names
+        tokens[data["name"]] = data["registration_token"]
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": project_key,
+                "agent_name": data["name"],
+                "policy": "open",
+                "registration_token": data["registration_token"],
+            },
+        )
+    return (names, tokens) if with_tokens else names
 
 
 # ============================================================================
@@ -159,7 +170,9 @@ async def test_broadcast_respects_block_all_policy(isolated_env):
     """Agents with contact_policy=block_all should be excluded from broadcasts."""
     server = build_mcp_server()
     async with Client(server) as client:
-        names = await _setup_project_with_agents(client, "/test/bcast-block", 3)
+        names, tokens = await _setup_project_with_agents(
+            client, "/test/bcast-block", 3, with_tokens=True
+        )
         sender = names[0]
         blocked_agent = names[1]
 
@@ -170,6 +183,7 @@ async def test_broadcast_respects_block_all_policy(isolated_env):
                 "project_key": "/test/bcast-block",
                 "agent_name": blocked_agent,
                 "policy": "block_all",
+                "registration_token": tokens[blocked_agent],
             },
         )
 
@@ -374,7 +388,7 @@ async def test_fetch_topic_tool(isolated_env):
     """fetch_topic returns all messages with matching topic across all senders."""
     server = build_mcp_server()
     async with Client(server) as client:
-        names = await _setup_project_with_agents(client, "/test/fetch-topic", 3)
+        names, tokens = await _setup_project_with_agents(client, "/test/fetch-topic", 3, with_tokens=True)
 
         # Two different senders send messages with the same topic
         await client.call_tool(
@@ -386,6 +400,7 @@ async def test_fetch_topic_tool(isolated_env):
                 "subject": "From agent 0",
                 "body_md": "First message",
                 "topic": "standup",
+                "sender_token": tokens[names[0]],
             },
         )
         await client.call_tool(
@@ -397,6 +412,7 @@ async def test_fetch_topic_tool(isolated_env):
                 "subject": "From agent 1",
                 "body_md": "Second message",
                 "topic": "standup",
+                "sender_token": tokens[names[1]],
             },
         )
         # Different topic (should not appear)
@@ -409,6 +425,7 @@ async def test_fetch_topic_tool(isolated_env):
                 "subject": "Different topic",
                 "body_md": "Not standup",
                 "topic": "other",
+                "sender_token": tokens[names[0]],
             },
         )
 
@@ -417,6 +434,8 @@ async def test_fetch_topic_tool(isolated_env):
             {
                 "project_key": "/test/fetch-topic",
                 "topic_name": "standup",
+                "agent_name": names[2],
+                "registration_token": tokens[names[2]],
             },
         )
         items = _get_list(result)

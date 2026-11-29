@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 import pytest
+from fastmcp import Client
 from rich.console import Console
 from rich.panel import Panel
 from rich.syntax import Syntax
@@ -70,6 +71,10 @@ def test_worktrees_functionality_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
       - With gate on, run a minimal Product Bus round-trip
     """
     console = Console(width=120, force_terminal=True, color_system="truecolor")
+    monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{tmp_path / 'worktrees-e2e.sqlite3'}")
+    from mcp_agent_mail.db import reset_database_state
+
+    reset_database_state()
 
     # Helper to (re)build MCP server with current env
     def _build_server():
@@ -128,9 +133,12 @@ def test_worktrees_functionality_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     # Ensure a project exists for the repo so guard install can resolve it
     async def _call_tool(tool_name: str, args: dict[str, Any]) -> Any:
-        mcp = _build_server()
-        _contents, structured = await mcp._mcp_call_tool(tool_name, args)
-        return structured
+        async with Client(_build_server()) as client:
+            result = await client.call_tool(tool_name, args)
+            structured = result.structured_content
+            if isinstance(structured, dict) and "result" in structured:
+                return structured["result"]
+            return result.data
 
     project_payload = __import__("asyncio").run(_call_tool("ensure_project", {"human_key": str(repo.resolve())}))
     console.print(Panel.fit(json.dumps(project_payload, indent=2), title="ensure_project result"))
@@ -178,9 +186,7 @@ def test_worktrees_functionality_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
     asyncio = __import__("asyncio")
 
     async def _call(tool_name: str, args: dict[str, Any]) -> Any:
-        mcp = _build_server()
-        _contents, structured = await mcp._mcp_call_tool(tool_name, args)
-        return structured
+        return await _call_tool(tool_name, args)
 
     try:
         asyncio.run(ensure_schema())
@@ -194,10 +200,13 @@ def test_worktrees_functionality_e2e(tmp_path: Path, monkeypatch: pytest.MonkeyP
         link = asyncio.run(_call("products_link", {"product_key": prod["product_uid"], "project_key": slug}))
         console.print(Panel.fit(json.dumps(link, indent=2), title="products_link result"))
 
-        mcp = _build_server()
-        res_list = __import__('asyncio').run(mcp._mcp_read_resource(f"resource://product/{prod['product_uid']}"))
-        assert res_list and getattr(res_list[0], "content", None)
-        payload = json.loads(res_list[0].content)
+        async def _read_product_resource():
+            async with Client(_build_server()) as client:
+                return await client.read_resource(f"resource://product/{prod['product_uid']}")
+
+        res_list = asyncio.run(_read_product_resource())
+        assert res_list and getattr(res_list[0], "text", None)
+        payload = json.loads(res_list[0].text)
         console.print(Panel.fit(json.dumps(payload, indent=2), title="resource://product payload"))
         assert any(p.get("slug") == slug for p in payload.get("projects", [])), "Linked project missing from product view"
     except Exception as exc:

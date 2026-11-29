@@ -59,18 +59,29 @@ async def test_contacts_only_requires_approval_then_allows(isolated_env):
             {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"},
         )
 
-        first = await client.call_tool(
-            "send_message",
+        with pytest.raises(ToolError, match="Contact requests are pending"):
+            await client.call_tool(
+                "send_message",
+                {
+                    "project_key": "Backend",
+                    "sender_name": "GreenCastle",
+                    "to": ["BlueLake"],
+                    "subject": "Ping",
+                    "body_md": "x",
+                },
+            )
+
+        # A send may create a pending request, but only the recipient may
+        # approve it. The sender cannot auto-approve its own first contact.
+        await client.call_tool(
+            "respond_contact",
             {
                 "project_key": "Backend",
-                "sender_name": "GreenCastle",
-                "to": ["BlueLake"],
-                "subject": "Ping",
-                "body_md": "x",
+                "to_agent": "BlueLake",
+                "from_agent": "GreenCastle",
+                "accept": True,
             },
         )
-        deliveries_first = first.data.get("deliveries") or []
-        assert deliveries_first and deliveries_first[0]["payload"]["subject"] == "Ping"
 
         ok = await client.call_tool(
             "send_message",

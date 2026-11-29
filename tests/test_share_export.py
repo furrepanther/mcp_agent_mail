@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 import threading
@@ -115,6 +116,44 @@ def _build_snapshot(tmp_path: Path) -> Path:
     finally:
         conn.close()
     return snapshot
+
+
+def _add_message_attestation(
+    snapshot: Path, *, digest_override: str | None = None
+) -> tuple[str, str]:
+    conn = sqlite3.connect(snapshot)
+    try:
+        conn.execute("ALTER TABLE messages ADD COLUMN body_sha256 TEXT")
+        conn.execute("ALTER TABLE messages ADD COLUMN attestation_version INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE messages ADD COLUMN supersedes_message_id TEXT")
+        body = conn.execute("SELECT body_md FROM messages WHERE id = 1").fetchone()[0]
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        conn.execute(
+            "UPDATE messages SET body_sha256 = ?, attestation_version = 1, revision = 1 WHERE id = 1",
+            (digest_override or digest,),
+        )
+        conn.executescript(
+            """
+            CREATE TRIGGER messages_attested_immutable
+            BEFORE UPDATE ON messages
+            FOR EACH ROW
+            WHEN OLD.attestation_version >= 1 AND (
+                NEW.subject IS NOT OLD.subject OR
+                NEW.body_md IS NOT OLD.body_md OR
+                NEW.ack_required IS NOT OLD.ack_required OR
+                NEW.attachments IS NOT OLD.attachments OR
+                NEW.body_sha256 IS NOT OLD.body_sha256
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'attested message content and provenance are immutable');
+            END;
+            """
+        )
+        conn.commit()
+        return body, digest
+    finally:
+        conn.close()
 
 
 def _build_multi_project_snapshot(tmp_path: Path) -> Path:
@@ -311,6 +350,94 @@ def test_scrub_snapshot_strict_preset(tmp_path: Path) -> None:
         attachments_raw = conn.execute("SELECT attachments FROM messages WHERE id = 1").fetchone()[0]
         assert body == "[Message body redacted]"
         assert attachments_raw == "[]"
+    finally:
+        conn.close()
+
+
+def test_scrub_snapshot_preserves_attestation_guard_on_export_copy(tmp_path: Path) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = _build_snapshot(source_dir)
+    source_body, source_digest = _add_message_attestation(source)
+    snapshot = tmp_path / "sanitized-snapshot.sqlite3"
+    share.create_sqlite_snapshot(source, snapshot, checkpoint=False)
+
+    summary = scrub_snapshot(snapshot, export_salt=b"attested-export")
+
+    assert summary.attested_body_digests_refreshed == 1
+    source_conn = sqlite3.connect(source)
+    snapshot_conn = sqlite3.connect(snapshot)
+    try:
+        source_row = source_conn.execute(
+            "SELECT body_md, body_sha256, ack_required FROM messages WHERE id = 1"
+        ).fetchone()
+        snapshot_row = snapshot_conn.execute(
+            "SELECT body_md, body_sha256, attestation_version, ack_required FROM messages WHERE id = 1"
+        ).fetchone()
+        assert source_row == (source_body, source_digest, 1)
+        assert snapshot_row[0] != source_body
+        assert snapshot_row[1] == hashlib.sha256(snapshot_row[0].encode("utf-8")).hexdigest()
+        assert snapshot_row[2:] == (1, 0)
+        trigger = snapshot_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_attested_immutable'"
+        ).fetchone()
+        assert trigger is not None and "attested message content and provenance are immutable" in trigger[0]
+        with pytest.raises(sqlite3.IntegrityError, match="attested message content"):
+            snapshot_conn.execute("UPDATE messages SET body_md = 'tampered' WHERE id = 1")
+    finally:
+        source_conn.close()
+        snapshot_conn.close()
+
+
+def test_scrub_snapshot_rolls_back_and_restores_guard_on_failure(tmp_path: Path) -> None:
+    snapshot = _build_snapshot(tmp_path)
+    source_body, source_digest = _add_message_attestation(snapshot)
+    conn = sqlite3.connect(snapshot)
+    try:
+        conn.execute(
+            "CREATE TRIGGER block_reservation_delete BEFORE DELETE ON file_reservations "
+            "BEGIN SELECT RAISE(ABORT, 'blocked scrub delete'); END"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with pytest.raises(sqlite3.IntegrityError, match="blocked scrub delete"):
+        scrub_snapshot(snapshot, export_salt=b"failing-export")
+
+    conn = sqlite3.connect(snapshot)
+    try:
+        row = conn.execute(
+            "SELECT body_md, body_sha256, ack_required FROM messages WHERE id = 1"
+        ).fetchone()
+        assert row == (source_body, source_digest, 1)
+        trigger = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_attested_immutable'"
+        ).fetchone()
+        assert trigger is not None
+        with pytest.raises(sqlite3.IntegrityError, match="attested message content"):
+            conn.execute("UPDATE messages SET body_md = 'tampered' WHERE id = 1")
+    finally:
+        conn.close()
+
+
+def test_scrub_snapshot_rejects_invalid_source_attestation(tmp_path: Path) -> None:
+    snapshot = _build_snapshot(tmp_path)
+    source_body, _ = _add_message_attestation(snapshot, digest_override="0" * 64)
+
+    with pytest.raises(ShareExportError, match="body digest does not match snapshot content"):
+        scrub_snapshot(snapshot, export_salt=b"invalid-attestation")
+
+    conn = sqlite3.connect(snapshot)
+    try:
+        row = conn.execute(
+            "SELECT body_md, body_sha256, ack_required FROM messages WHERE id = 1"
+        ).fetchone()
+        assert row == (source_body, "0" * 64, 1)
+        trigger = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'messages_attested_immutable'"
+        ).fetchone()
+        assert trigger is not None
     finally:
         conn.close()
 

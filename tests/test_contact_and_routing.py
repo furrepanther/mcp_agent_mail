@@ -24,13 +24,12 @@ async def test_contact_auto_allow_same_thread(isolated_env):
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "BlueLake"},
         )
-        # Tighten policy to require contact; enforcement enabled by default
+        # Seed the thread while delivery is explicitly open, then tighten the
+        # recipient policy and prove existing thread participants may continue.
         await client.call_tool(
             "set_contact_policy",
-            {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"},
+            {"project_key": "Backend", "agent_name": "BlueLake", "policy": "open"},
         )
-
-        # Seed thread with ack-required message (bypasses enforcement)
         first = await client.call_tool(
             "send_message",
             {
@@ -45,6 +44,10 @@ async def test_contact_auto_allow_same_thread(isolated_env):
         deliveries = first.data.get("deliveries") or []
         thread_id = deliveries[0]["payload"].get("thread_id") or deliveries[0]["payload"].get("id")
         assert thread_id
+        await client.call_tool(
+            "set_contact_policy",
+            {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"},
+        )
 
         # Beta replies (becomes a sender on the same thread)
         # Use reply_message which preserves thread id

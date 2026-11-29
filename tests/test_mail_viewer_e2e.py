@@ -46,8 +46,9 @@ async def _setup_test_data(settings: _config.Settings) -> dict:
         # Create messages
         await session.execute(
             text(
-                "INSERT INTO messages (project_id, subject, body_md, importance, ack_required, sender_id, thread_id, created_ts) "
-                "VALUES (:pid, :subj, :body, :imp, :ack, :sid, :tid, datetime('now'))"
+                "INSERT INTO messages (project_id, subject, body_md, importance, ack_required, sender_id, thread_id, "
+                "attestation_version, revision, created_ts) "
+                "VALUES (:pid, :subj, :body, :imp, :ack, :sid, :tid, 0, 0, datetime('now'))"
             ),
             {
                 "pid": project_id,
@@ -61,8 +62,9 @@ async def _setup_test_data(settings: _config.Settings) -> dict:
         )
         await session.execute(
             text(
-                "INSERT INTO messages (project_id, subject, body_md, importance, ack_required, sender_id, thread_id, created_ts) "
-                "VALUES (:pid, :subj, :body, :imp, :ack, :sid, :tid, datetime('now'))"
+                "INSERT INTO messages (project_id, subject, body_md, importance, ack_required, sender_id, thread_id, "
+                "attestation_version, revision, created_ts) "
+                "VALUES (:pid, :subj, :body, :imp, :ack, :sid, :tid, 0, 0, datetime('now'))"
             ),
             {
                 "pid": project_id,

@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 
+import mcp_agent_mail.storage as storage_module
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.config import get_settings
 from mcp_agent_mail.storage import AsyncFileLock
@@ -70,6 +71,7 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "GreenCastle"},
         )
+        registration_token = registration.data["registration_token"]
         res = await client.call_tool(
             "send_message",
             {
@@ -82,6 +84,7 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
             },
         )
         assert res.data.get("deliveries")
+
 
     # Now originals enabled
     monkeypatch.setenv("KEEP_ORIGINAL_IMAGES", "true")
@@ -96,7 +99,7 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
                 "program": "codex",
                 "model": "gpt-5",
                 "name": "GreenCastle",
-                "registration_token": registration.data["registration_token"],
+                "registration_token": registration_token,
             },
         )
         res2 = await client2.call_tool(
@@ -133,12 +136,49 @@ async def test_async_file_lock_recovers_stale(tmp_path, monkeypatch):
     assert not lock_path.exists()
 
 
-def test_async_file_lock_destructor_survives_interpreter_teardown(monkeypatch):
-    """Telemetry cleanup must not raise after module globals are cleared."""
-    import mcp_agent_mail.storage as storage_module
-
-    lock = object.__new__(AsyncFileLock)
+def test_async_file_lock_finalizer_tolerates_module_teardown(tmp_path, monkeypatch):
+    """Interpreter shutdown must not turn telemetry cleanup into stderr noise."""
+    lock = AsyncFileLock(tmp_path / ".archive.lock")
     monkeypatch.setattr(storage_module, "_ACTIVE_LOCK_INSTANCES", None)
     monkeypatch.setattr(storage_module, "_LOCK_INSTANCES_GUARD", None)
 
+    # Simulate CPython clearing module globals before remaining instances are
+    # finalized.  The destructor must be a no-op rather than raising.
     lock.__del__()
+
+
+@pytest.mark.asyncio
+async def test_notification_signal_write_failure_releases_debounce_reservation(isolated_env, monkeypatch, tmp_path):
+    from mcp_agent_mail.config import clear_settings_cache
+
+    monkeypatch.setenv("NOTIFICATIONS_ENABLED", "true")
+    monkeypatch.setenv("NOTIFICATIONS_SIGNALS_DIR", str(tmp_path / "signals"))
+    monkeypatch.setenv("NOTIFICATIONS_DEBOUNCE_MS", "60000")
+    clear_settings_cache()
+    settings = get_settings()
+    key = ("notification-test", "BlueLake")
+    storage_module._SIGNAL_DEBOUNCE.pop(key, None)
+    original_to_thread = storage_module._to_thread
+
+    async def fail_write(*args, **kwargs):
+        raise OSError("simulated signal filesystem failure")
+
+    monkeypatch.setattr(storage_module, "_to_thread", fail_write)
+    with pytest.raises(OSError, match="simulated signal filesystem failure"):
+        await storage_module.emit_notification_signal(
+            settings,
+            key[0],
+            key[1],
+            {"id": 41, "from": "Sender", "subject": "retry me"},
+        )
+    assert key not in storage_module._SIGNAL_DEBOUNCE
+
+    monkeypatch.setattr(storage_module, "_to_thread", original_to_thread)
+    assert await storage_module.emit_notification_signal(
+        settings,
+        key[0],
+        key[1],
+        {"id": 41, "from": "Sender", "subject": "retry me"},
+    )
+    assert (tmp_path / "signals" / "projects" / key[0] / "agents" / f"{key[1]}.signal").exists()
+    storage_module._SIGNAL_DEBOUNCE.pop(key, None)

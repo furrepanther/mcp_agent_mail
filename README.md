@@ -1642,6 +1642,7 @@ Messages are GitHub-Flavored Markdown with JSON frontmatter (fenced by `---json`
 - `send_message(project_key, sender_name, to[], subject, body_md, cc?, bcc?, attachment_paths?, convert_images?, importance?, ack_required?, thread_id?, auto_contact_if_blocked?)`
 - Writes a canonical message under `messages/YYYY/MM/`, an outbox copy for the sender, and inbox copies for each recipient; commits all artifacts.
 - Optionally converts images (local paths or data URIs) to WebP and embeds small ones inline.
+- If contact approval is required, the call may create an idempotent pending contact request and then return `CONTACT_REQUIRED`. It never approves on the recipient's behalf, delivers the requested message before approval, or creates a missing agent identity. The recipient must approve before the sender retries.
 
 ```mermaid
 sequenceDiagram
@@ -2094,10 +2095,9 @@ Common variables you may set:
 | `ACK_ESCALATION_CLAIM_EXCLUSIVE` | `false` | Make escalation file reservation exclusive |
 | `ACK_ESCALATION_CLAIM_HOLDER_NAME` |  | Ops agent name to own escalation file reservations |
 | `CONTACT_ENFORCEMENT_ENABLED` | `true` | Enforce contact policy before messaging |
-| `CONTACT_AUTO_TTL_SECONDS` | `86400` | TTL for auto-approved contacts (1 day) |
-| `CONTACT_AUTO_RETRY_ENABLED` | `true` | Auto-retry contact requests on policy violations |
-| `MESSAGING_AUTO_REGISTER_RECIPIENTS` | `true` | Automatically create missing local recipients during `send_message` and retry routing |
-| `MESSAGING_AUTO_HANDSHAKE_ON_BLOCK` | `true` | When contact policy blocks delivery, attempt a contact handshake (auto-accept) and retry |
+| `CONTACT_AUTO_TTL_SECONDS` | `86400` | TTL for a pending contact request (1 day) |
+| `MESSAGING_AUTO_CONTACT_REQUEST_ON_BLOCK` | `true` | Submit a pending approval request when `send_message` is blocked; never auto-approve or retry delivery |
+| `MESSAGING_AUTO_HANDSHAKE_ON_BLOCK` | unset | Deprecated alias used only when `MESSAGING_AUTO_CONTACT_REQUEST_ON_BLOCK` is unset; it also submits a pending request only |
 | `TOOLS_LOG_ENABLED` | `true` | Log tool invocations for debugging |
 | `LOG_RICH_ENABLED` | `true` | Enable Rich console logging |
 | `LOG_INCLUDE_TRACE` | `false` | Include trace-level logs |
@@ -2275,7 +2275,7 @@ Output format (all tools/resources):
 | `register_agent` | `register_agent(project_key: str, program: str, model: str, name?: str, task_description?: str, attachments_policy?: str)` | Agent profile dict | Creates/updates agent; writes profile to Git |
 | `whois` | `whois(project_key: str, agent_name: str, include_recent_commits?: bool, commit_limit?: int)` | Agent profile dict | Enriched profile for one agent (optionally includes recent commits) |
 | `create_agent_identity` | `create_agent_identity(project_key: str, program: str, model: str, name_hint?: str, task_description?: str, attachments_policy?: str)` | Agent profile dict | Always creates a new unique agent |
-| `send_message` | `send_message(project_key: str, sender_name: str, to: list[str], subject: str, body_md: str, cc?: list[str], bcc?: list[str], attachment_paths?: list[str], convert_images?: bool, importance?: str, ack_required?: bool, thread_id?: str, auto_contact_if_blocked?: bool)` | `{deliveries: list, count: int, attachments?}` | Writes canonical + inbox/outbox, converts images. Non-absolute `attachment_paths` resolve relative to the project archive root. |
+| `send_message` | `send_message(project_key: str, sender_name: str, to: list[str], subject: str, body_md: str, cc?: list[str], bcc?: list[str], attachment_paths?: list[str], convert_images?: bool, importance?: str, ack_required?: bool, thread_id?: str, auto_contact_if_blocked?: bool)` | `{deliveries: list, count: int, attachments?}` | Writes canonical + inbox/outbox, converts images. A blocked call may submit a pending contact request, but the recipient must approve before the message can be sent. Missing recipients are never auto-registered. Non-absolute `attachment_paths` resolve relative to the project archive root. |
 | `reply_message` | `reply_message(project_key: str, message_id: int, sender_name: str, body_md: str, to?: list[str], cc?: list[str], bcc?: list[str], subject_prefix?: str)` | `{thread_id, reply_to, deliveries: list, count: int, attachments?}` | Preserves/creates thread, inherits flags |
 | `request_contact` | `request_contact(project_key: str, from_agent: str, to_agent: str, to_project?: str, reason?: str, ttl_seconds?: int)` | Contact link dict | Request permission to message another agent |
 | `respond_contact` | `respond_contact(project_key: str, to_agent: str, from_agent: str, accept: bool, from_project?: str, ttl_seconds?: int)` | Contact link dict | Approve or deny a contact request |
@@ -2287,7 +2287,7 @@ Output format (all tools/resources):
 | `macro_start_session` | `macro_start_session(human_key: str, program: str, model: str, task_description?: str, agent_name?: str, file_reservation_paths?: list[str], file_reservation_reason?: str, file_reservation_ttl_seconds?: int, inbox_limit?: int)` | `{project, agent, file_reservations, inbox}` | Orchestrates ensure→register→optional file reservation→inbox fetch |
 | `macro_prepare_thread` | `macro_prepare_thread(project_key: str, thread_id: str, program: str, model: str, agent_name?: str, task_description?: str, register_if_missing?: bool, include_examples?: bool, inbox_limit?: int, include_inbox_bodies?: bool, llm_mode?: bool, llm_model?: str)` | `{project, agent, thread, inbox}` | Bundles registration, thread summary, and inbox context |
 | `macro_file_reservation_cycle` | `macro_file_reservation_cycle(project_key: str, agent_name: str, paths: list[str], ttl_seconds?: int, exclusive?: bool, reason?: str, auto_release?: bool)` | `{file_reservations, released}` | File Reservation + optionally release surfaces around a focused edit block |
-| `macro_contact_handshake` | `macro_contact_handshake(project_key: str, requester|agent_name: str, target|to_agent: str, to_project?: str, reason?: str, ttl_seconds?: int, auto_accept?: bool, welcome_subject?: str, welcome_body?: str)` | `{request, response, welcome_message}` | Automates contact request/approval and optional welcome ping |
+| `macro_contact_handshake` | `macro_contact_handshake(project_key: str, requester|agent_name: str, target|to_agent: str, to_project?: str, reason?: str, ttl_seconds?: int, auto_accept?: bool, requester_registration_token?: str, target_registration_token?: str, welcome_subject?: str, welcome_body?: str)` | `{request, response, welcome_message}` | Optional approval requires authentication for both requester and target before any request is created; a failed approval leaves no partial pending request. |
 | `search_messages` | `search_messages(project_key: str, query: str, limit?: int)` | `list[dict]` | FTS5 search (bm25) |
 | `summarize_thread` | `summarize_thread(project_key: str, thread_id: str, include_examples?: bool, llm_mode?: bool, llm_model?: str, per_thread_limit?: int)` | Single: `{thread_id, summary, examples}` Multi (comma-sep): `{threads[], aggregate}` | Extracts participants, key points, actions. Use comma-separated thread_id for multi-thread digest. |
 | `install_precommit_guard` | `install_precommit_guard(project_key: str, code_repo_path: str)` | `{hook}` | Install a Git pre-commit guard in a target repo |
@@ -2605,13 +2605,23 @@ Peer traffic is fail-closed and requires an explicit host contract:
 | `AGENT_MAIL_BRIDGE_PEER_TOKEN_PRIMUS` | Token used by Datacube when delivering to Primus | set in the service environment | n/a |
 | `AGENT_MAIL_BRIDGE_PEER_TOKEN_DATACUBE` | Token used by Primus when delivering to Datacube | n/a | set in the service environment |
 
-The canonical mailbox identities are `PurpleCanyon` on Datacube and
-`RoseStone` on Primus.  The bridge process is a transport process, not a
-third mailbox.  Retired names such as `SwiftCat`, `TealCove`, `AmberGrove`,
-`GreenStone`, and `mister-fixit` are rejected for new bridge traffic and stale
-queued rows are blocked rather than replayed under a guessed identity.  A
-receive also requires the configured peer record, enabled state, peer token,
-and non-empty source project provenance.
+The canonical bridge owner identities are `PurpleCanyon` on Datacube and
+`RoseStone` on Primus. Transport and worker metadata do not create additional
+Agent Mail identities. Retired names including `TealCove`, `SwiftCat`,
+`AmberGrove`, `GreenStone`, and `mister-fixit` are rejected at registration
+and bridge boundaries; stale queued rows are blocked rather than replayed
+under a guessed identity.  A receive also
+requires the configured peer record, enabled state, peer token, and non-empty
+source project provenance.
+
+`delivery_pipeline_status` reports aggregate bridge and notification queue
+states and emits body-free alerts with record IDs for terminal failures,
+blocked deliveries, retries, and possibly abandoned sending claims.  The send and flush
+responses also include structured alerts.  A stale claim is a prompt to check
+whether its worker is still active; it does not authorize terminating a slow
+worker.  Queue records remain durable for inspection and recovery.  Bridge
+tokens must use the host-scoped variables above; unscoped shared-token fallback
+variables are ignored.
 
 ---
 

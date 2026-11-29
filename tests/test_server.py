@@ -237,7 +237,10 @@ async def test_file_reservation_enforcement_blocks_message_on_overlap(isolated_e
 
 
 @pytest.mark.asyncio
-async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
+@pytest.mark.parametrize("holder_policy,expected_notified", [("open", True), ("block_all", False)])
+async def test_force_release_file_reservation_stale(
+    isolated_env, monkeypatch, caplog, holder_policy, expected_notified
+):
     monkeypatch.setenv("FILE_RESERVATION_INACTIVITY_SECONDS", "5")
     monkeypatch.setenv("FILE_RESERVATION_ACTIVITY_GRACE_SECONDS", "1")
     clear_settings_cache()
@@ -245,7 +248,7 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
         server = build_mcp_server()
         async with Client(server) as client:
             await client.call_tool("ensure_project", {"human_key": "/backend"})
-            await client.call_tool(
+            holder = await client.call_tool(
                 "register_agent",
                 {
                     "project_key": "Backend",
@@ -254,13 +257,22 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
                     "name": "BlueLake",
                 },
             )
-            await client.call_tool(
+            actor = await client.call_tool(
                 "register_agent",
                 {
                     "project_key": "Backend",
                     "program": "codex",
                     "model": "gpt-5",
                     "name": "GreenLake",
+                },
+            )
+            await client.call_tool(
+                "set_contact_policy",
+                {
+                    "project_key": "Backend",
+                    "agent_name": "BlueLake",
+                    "policy": holder_policy,
+                    "registration_token": holder.data["registration_token"],
                 },
             )
             reservation = await client.call_tool(
@@ -292,10 +304,17 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
                     "project_key": "Backend",
                     "agent_name": "GreenLake",
                     "file_reservation_id": reservation_id,
+                    "registration_token": actor.data["registration_token"],
                 },
             )
             assert force.data["released"] == 1
-            assert force.data["reservation"]["notified"] is True
+            assert force.data["reservation"]["notified"] is expected_notified
+            if expected_notified:
+                assert force.data["reservation"]["notification_status"] == "sent"
+            else:
+                assert force.data["reservation"]["notification_status"] == "failed"
+                assert force.data["reservation"]["notification_error"]["type"]
+                assert "notification failed" in caplog.text.lower()
             resource = await client.read_resource("resource://file_reservations/backend?active_only=false")
             payload = json.loads(resource[0].text)
             released = next(item for item in payload if item["id"] == reservation_id)
@@ -309,7 +328,7 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
                 },
             )
             messages = inbox.structured_content.get("result", [])
-            assert any("Released stale lock" in msg["subject"] for msg in messages)
+            assert any("Released stale lock" in msg["subject"] for msg in messages) is expected_notified
     finally:
         clear_settings_cache()
 
@@ -499,7 +518,9 @@ async def test_search_and_summarize(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_attachment_conversion(isolated_env):
+async def test_attachment_conversion(isolated_env, monkeypatch):
+    monkeypatch.setenv("ALLOW_ABSOLUTE_ATTACHMENT_PATHS", "true")
+    clear_settings_cache()
     storage_root = Path(get_settings().storage.root).expanduser().resolve()
     image_path = storage_root.parent / "temp.png"
     image = Image.new("RGB", (2, 2), color=(255, 0, 0))
@@ -574,6 +595,8 @@ async def test_rich_logger_does_not_throw(isolated_env, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_server_level_attachment_policy_override(isolated_env, monkeypatch):
+    monkeypatch.setenv("ALLOW_ABSOLUTE_ATTACHMENT_PATHS", "true")
+    clear_settings_cache()
     # Force server to convert images regardless of agent policy
     monkeypatch.setenv("CONVERT_IMAGES", "true")
     from mcp_agent_mail import config as _config

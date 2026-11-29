@@ -507,6 +507,15 @@ async def test_message_read_persists_to_database(isolated_env):
         )
         receiver_name = receiver_result.data["name"]
 
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "/test/session/read",
+                "agent_name": receiver_name,
+                "policy": "open",
+            },
+        )
+
         # Send message
         send_result = await client.call_tool(
             "send_message",
@@ -573,6 +582,15 @@ async def test_message_acknowledge_persists_to_database(isolated_env):
             },
         )
         receiver_name = receiver_result.data["name"]
+
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "/test/session/ack",
+                "agent_name": receiver_name,
+                "policy": "open",
+            },
+        )
 
         # Send message with ack required
         send_result = await client.call_tool(

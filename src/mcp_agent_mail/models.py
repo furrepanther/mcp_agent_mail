@@ -216,6 +216,27 @@ class AgentMailBridgeDelivery(SQLModel, table=True):
     completed_ts: Optional[datetime] = Field(default=None)
 
 
+class AgentMailNotificationOutbox(SQLModel, table=True):
+    """Durable local notification work created with each recipient message."""
+
+    __tablename__ = "agent_mail_notification_outbox"
+    __table_args__ = (
+        UniqueConstraint("message_id", "agent_id", name="uq_agent_mail_notification_message_agent"),
+        Index("idx_agent_mail_notification_status", "status", "created_ts"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    message_id: int = Field(foreign_key="messages.id", index=True)
+    project_id: int = Field(foreign_key="projects.id", index=True)
+    agent_id: int = Field(foreign_key="agents.id", index=True)
+    status: str = Field(default="queued", max_length=32)
+    attempts: int = Field(default=0)
+    last_error: str = Field(default="", max_length=2048)
+    created_ts: datetime = Field(default_factory=_utcnow_naive)
+    updated_ts: datetime = Field(default_factory=_utcnow_naive)
+    delivered_ts: Optional[datetime] = Field(default=None)
+
+
 class FileReservation(SQLModel, table=True):
     __tablename__ = "file_reservations"
     __table_args__ = (

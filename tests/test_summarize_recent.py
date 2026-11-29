@@ -60,7 +60,12 @@ async def _setup_project_with_agents(client, project_key: str, count: int) -> li
             },
         )
         data = _get_data(result)
-        names.append(data["name"])
+        name = data["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {"project_key": project_key, "agent_name": name, "policy": "open"},
+        )
+        names.append(name)
     return names
 
 

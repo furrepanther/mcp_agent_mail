@@ -11,10 +11,16 @@ Reference: mcp_agent_mail-2xf
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 from fastmcp import Client
+from sqlalchemy import select
 
+import mcp_agent_mail.app as app_module
 from mcp_agent_mail.app import build_mcp_server
+from mcp_agent_mail.db import get_session
+from mcp_agent_mail.models import Agent
 from mcp_agent_mail.utils import (
     ADJECTIVES,
     NOUNS,
@@ -254,6 +260,73 @@ async def test_register_agent_with_explicit_valid_name(isolated_env):
         )
 
         assert result.data["name"] == "BlueMountain"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retired_name",
+    ["AmberGrove", "GreenStone", "SwiftCat", "TealCove", "mister-fixit"],
+)
+async def test_register_agent_cannot_recreate_retired_identity(isolated_env, retired_name):
+    server = build_mcp_server()
+    async with Client(server) as client:
+        await client.call_tool("ensure_project", {"human_key": "/test/retired-identities"})
+        result = await client.call_tool(
+            "register_agent",
+            {
+                "project_key": "/test/retired-identities",
+                "program": "test-program",
+                "model": "test-model",
+                "name": retired_name,
+            },
+            raise_on_error=False,
+        )
+
+    assert result.is_error is True
+    assert "is retired and cannot be registered again" in " ".join(
+        getattr(content, "text", "") for content in result.content
+    )
+    async with get_session() as session:
+        rows = await session.execute(select(Agent).where(Agent.name == retired_name))
+        assert rows.scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_generated_agent_name_skips_retired_names(isolated_env, monkeypatch, tmp_path):
+    generated_names = iter(("TealCove", "BlueLake"))
+
+    async def name_does_not_exist(_project, _name):
+        return False
+
+    async def temporary_archive(_settings, _project_slug):
+        return SimpleNamespace(root=tmp_path / "archive")
+
+    monkeypatch.setattr(app_module, "generate_agent_name", lambda: next(generated_names))
+    monkeypatch.setattr(app_module, "_agent_name_exists", name_does_not_exist)
+    monkeypatch.setattr(app_module, "ensure_archive", temporary_archive)
+
+    generated = await app_module._generate_unique_agent_name(
+        SimpleNamespace(slug="test-retired-name-filter"),
+        SimpleNamespace(agent_name_enforcement_mode="coerce"),
+    )
+
+    assert generated == "BlueLake"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retired_name", ["TealCove", "tealcove", "Teal-Cove"])
+async def test_internal_agent_resolution_rejects_retired_names_before_storage(retired_name):
+    project = SimpleNamespace(id=1, slug="retired-identity-test")
+    settings = SimpleNamespace(
+        agent_name_enforcement_mode="coerce",
+        window_identity_uuid="",
+        window_identity_ttl_days=30,
+    )
+
+    with pytest.raises(app_module.ToolExecutionError, match="retired"):
+        await app_module._get_or_create_agent(
+            project, retired_name, "test-program", "test-model", "", settings
+        )
 
 
 @pytest.mark.asyncio
@@ -567,6 +640,17 @@ async def test_send_message_with_valid_agents(isolated_env):
             },
         )
         recipient_name = recipient_result.data["name"]
+
+        # This test covers valid-name routing, not the default first-contact
+        # approval policy. Explicitly opt the test recipient into open delivery.
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "/test/valid",
+                "agent_name": recipient_name,
+                "policy": "open",
+            },
+        )
 
         # Send message should succeed
         result = await client.call_tool(

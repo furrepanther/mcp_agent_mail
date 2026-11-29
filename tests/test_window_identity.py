@@ -408,6 +408,7 @@ async def test_window_persistence_across_sessions(isolated_env, monkeypatch):
             },
         )
         name1 = r1.data["name"]
+        registration_token = r1.data["registration_token"]
 
     # Second session (new client, same server/DB)
     async with Client(server) as client:
@@ -417,6 +418,7 @@ async def test_window_persistence_across_sessions(isolated_env, monkeypatch):
                 "project_key": "/test/window",
                 "program": "session-2",
                 "model": "test",
+                "registration_token": registration_token,
             },
         )
         name2 = r2.data["name"]

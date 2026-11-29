@@ -1612,6 +1612,7 @@ source = { editable = "." }
 dependencies = [
     { name = "aiolimiter" },
     { name = "aiosqlite" },
+    { name = "anyio" },
     { name = "attrs" },
     { name = "authlib" },
     { name = "bleach" },
@@ -1659,6 +1660,7 @@ postgres = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "pytest" },
     { name = "pytest-asyncio" },
     { name = "pytest-cov" },
     { name = "pytest-timeout" },
@@ -1668,6 +1670,7 @@ dev = [
 requires-dist = [
     { name = "aiolimiter", specifier = ">=1.1.0" },
     { name = "aiosqlite", specifier = ">=0.20.0" },
+    { name = "anyio", specifier = ">=4.5.0" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.30.0" },
     { name = "attrs", specifier = ">=24.2.0" },
     { name = "authlib", specifier = ">=1.5.2,<1.6" },
@@ -1710,6 +1713,7 @@ provides-extras = ["postgres", "dev"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "pytest", specifier = ">=8.3.3" },
     { name = "pytest-asyncio", specifier = ">=1.2.0" },
     { name = "pytest-cov", specifier = ">=7.0.0" },
     { name = "pytest-timeout", specifier = ">=2.4.0" },

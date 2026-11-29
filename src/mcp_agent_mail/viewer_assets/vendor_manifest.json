@@ -1,13 +1,13 @@
 {
   "sql_js": {
     "version": "1.10.1",
-    "source": "https://github.com/sql-js/sql.js/releases/tag/v1.10.1",
+    "source": "https://github.com/sql-js/sql.js/releases/download/v1.10.1/sqljs-wasm.zip",
     "files": {
       "sql-wasm.js": {
-        "sha256": "f5c0404031cc8a1e2d6d856e154536775e4ec520b5471d00306e83d4edeb9fc2"
+        "sha256": "3358bb12892642698c0804c85cba48de562bc2de324fe58a422f282832c79c01"
       },
       "sql-wasm.wasm": {
-        "sha256": "0734155c83e493983d1f2ff5b09a4fab6e35a32e9449c7e4e545756439f62d73"
+        "sha256": "0dd303461068b2d465b0cff8ade3ece7310a7df3b616c51c2de8f24720b92094"
       }
     }
   },

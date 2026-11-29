@@ -1895,9 +1895,9 @@ def _try_clean_stale_git_lock(repo_root: Path, max_age_seconds: float = 300.0) -
     Only removes locks older than max_age_seconds to avoid removing active locks.
     """
     lock_path = repo_root / ".git" / "index.lock"
-    if not lock_path.exists():
-        return False
     try:
+        if not lock_path.exists():
+            return False
         mtime = lock_path.stat().st_mtime
         age = time.time() - mtime
         if age > max_age_seconds:
@@ -3337,8 +3337,11 @@ async def emit_notification_signal(
         await _to_thread(_write_signal)
         return True
     except Exception:
-        # Signal emission is best-effort; don't fail message delivery
-        return False
+        # A failed write must not consume its debounce reservation.  The caller
+        # records the failure in the durable notification outbox and retries.
+        if _SIGNAL_DEBOUNCE.get(debounce_key) == now_ms:
+            _SIGNAL_DEBOUNCE.pop(debounce_key, None)
+        raise
 
 
 async def clear_notification_signal(

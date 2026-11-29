@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
+from typing import Any, cast
 
 import pytest
 from fastmcp import Client
-from sqlalchemy import text
+from sqlalchemy import select
 
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.db import get_session
+from mcp_agent_mail.models import Agent, Message, MessageRecipient, Project
 
 
 @pytest.mark.asyncio
@@ -23,29 +26,55 @@ async def test_views_ack_required_and_ack_overdue_resources(isolated_env):
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "RedStone"},
         )
-        m1 = await client.call_tool(
-            "send_message",
-            {
-                "project_key": "Backend",
-                "sender_name": "GreenCastle",
-                "to": ["RedStone"],
-                "subject": "NeedsAck",
-                "body_md": "hello",
-                "ack_required": True,
-            },
-        )
-        msg = (m1.data.get("deliveries") or [{}])[0].get("payload", {})
-        mid = int(msg.get("id"))
+        # Insert a historically old attested message directly. The API creates
+        # timestamps from the model's clock, while attested timestamps are
+        # immutable after insertion; direct insertion makes this fixture exact
+        # without weakening that production invariant.
+        body = "hello"
+        backdate = _dt.datetime.now(_dt.timezone.utc).replace(tzinfo=None) - _dt.timedelta(minutes=5)
+        async with get_session() as session:
+            project = (
+                await session.execute(select(Project).where(cast(Any, Project.human_key) == "/backend"))
+            ).scalar_one()
+            sender = (
+                await session.execute(
+                    select(Agent).where(
+                        cast(Any, Agent.project_id) == project.id,
+                        cast(Any, Agent.name) == "GreenCastle",
+                    )
+                )
+            ).scalar_one()
+            recipient = (
+                await session.execute(
+                    select(Agent).where(
+                        cast(Any, Agent.project_id) == project.id,
+                        cast(Any, Agent.name) == "RedStone",
+                    )
+                )
+            ).scalar_one()
+            message = Message(
+                project_id=project.id,
+                sender_id=sender.id,
+                subject="NeedsAck",
+                body_md=body,
+                ack_required=True,
+                created_ts=backdate,
+                body_sha256=hashlib.sha256(body.encode("utf-8")).hexdigest(),
+                attestation_version=1,
+                revision=1,
+            )
+            session.add(message)
+            await session.flush()
+            assert message.id is not None
+            session.add(
+                MessageRecipient(message_id=message.id, agent_id=recipient.id, kind="to")
+            )
+            await session.commit()
+            mid = message.id
 
         # ack-required view should include it
         blocks = await client.read_resource("resource://views/ack-required/RedStone?project=Backend&limit=10")
         assert blocks and "NeedsAck" in (blocks[0].text or "")
-
-        # Backdate created_ts in DB to ensure it's older than 1 minute
-        backdate = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=5)
-        async with get_session() as session:
-            await session.execute(text("UPDATE messages SET created_ts = :ts WHERE id = :mid"), {"ts": backdate, "mid": mid})
-            await session.commit()
 
         # ack-overdue with ttl_minutes=1 should include it
         blocks2 = await client.read_resource("resource://views/ack-overdue/RedStone?project=Backend&ttl_minutes=1&limit=10")

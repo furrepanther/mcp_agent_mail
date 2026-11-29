@@ -73,10 +73,11 @@ def test_cli_list_projects_and_serve_http_overrides(isolated_env, monkeypatch):
     assert res.exit_code == 0
     # serve-http should honor host/port/path overrides and not crash (monkeypatch uvicorn)
     calls: dict[str, object] = {}
-    def fake_uvicorn_run(app, host, port, log_level="info"):
+    def fake_uvicorn_run(app, host, port, log_level="info", **kwargs):
         calls["host"] = host
         calls["port"] = port
         calls["log_level"] = log_level
+        calls.update(kwargs)
     monkeypatch.setattr("uvicorn.run", fake_uvicorn_run)
     res2 = runner.invoke(app, ["serve-http", "--host", "0.0.0.0", "--port", "9999", "--path", "/m"])
     assert res2.exit_code == 0

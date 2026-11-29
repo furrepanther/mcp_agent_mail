@@ -66,7 +66,12 @@ async def _seed_project(client, project_key: str, count: int) -> list[str]:
                 "task_description": f"agent-{i}",
             },
         )
-        names.append(_data(result)["name"])
+        name = _data(result)["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {"project_key": project_key, "agent_name": name, "policy": "open"},
+        )
+        names.append(name)
     return names
 
 
