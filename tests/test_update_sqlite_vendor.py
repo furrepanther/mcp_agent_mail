@@ -32,10 +32,12 @@ def test_release_archive_extracts_only_exact_assets() -> None:
 
 
 def test_release_archive_rejects_missing_or_duplicate_assets() -> None:
-    with pytest.raises(ValueError, match="exactly one 'sql-wasm.wasm'"):
+    with pytest.raises(ValueError, match=r"exactly one 'sql-wasm\.wasm'"):
         vendor_updater._extract_assets(_release_zip(include_wasm=False))
-    with pytest.raises(ValueError, match="exactly one 'sql-wasm.js'"):
-        vendor_updater._extract_assets(_release_zip(duplicate_js=True))
+    with pytest.warns(UserWarning, match=r"Duplicate name: 'sql-wasm\.js'"):
+        duplicate_archive = _release_zip(duplicate_js=True)
+    with pytest.raises(ValueError, match=r"exactly one 'sql-wasm\.js'"):
+        vendor_updater._extract_assets(duplicate_archive)
 
 
 def test_release_archive_rejects_non_zip_bytes() -> None:
@@ -50,7 +52,7 @@ def test_release_tag_normalization(tag: str) -> None:
 
 @pytest.mark.parametrize("tag", ["../v1.10.1", "v1.10.1/extra", "latest"])
 def test_release_tag_rejects_path_or_unpinned_values(tag: str) -> None:
-    with pytest.raises(ValueError, match="Invalid sql.js release tag"):
+    with pytest.raises(ValueError, match=r"Invalid sql\.js release tag"):
         vendor_updater._normalize_tag(tag)
 
 

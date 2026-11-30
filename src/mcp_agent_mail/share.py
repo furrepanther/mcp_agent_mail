@@ -1759,11 +1759,16 @@ def copy_viewer_assets(output_dir: Path) -> None:
     viewer_root = output_dir / "viewer"
     viewer_root.mkdir(parents=True, exist_ok=True)
 
+    def is_runtime_bytecode(relative: Path) -> bool:
+        return "__pycache__" in relative.parts or relative.suffix.lower() in {".pyc", ".pyo"}
+
     # Attempt to copy from live source tree first
     source_tree = Path(__file__).parent / "viewer_assets"
     if source_tree.exists() and source_tree.is_dir():
         for src_path in sorted(p for p in source_tree.rglob("*") if p.is_file()):
             rel = src_path.relative_to(source_tree)
+            if is_runtime_bytecode(rel):
+                continue
             dest = viewer_root / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(src_path.read_bytes())
@@ -1777,6 +1782,8 @@ def copy_viewer_assets(output_dir: Path) -> None:
     def _walk(node: Any, relative: Path) -> None:
         for child in node.iterdir():
             child_relative = relative / child.name
+            if is_runtime_bytecode(child_relative):
+                continue
             if child.is_dir():
                 _walk(child, child_relative)
             else:

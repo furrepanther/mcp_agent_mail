@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import os
+import secrets
+import socket
 import time
 from pathlib import Path
 
@@ -408,13 +410,20 @@ class TestAsyncFileLock:
         lock_path = storage_root / "stale.lock"
 
         # Create a stale lock file with a dead PID
-        lock_path.touch()
+        owner_token = secrets.token_hex(16)
+        lock_path.write_text(owner_token, encoding="ascii")
         metadata_path = storage_root / "stale.lock.owner.json"
         import json
-        metadata_path.write_text(json.dumps({
-            "pid": 99999999,  # Non-existent PID
-            "created_ts": time.time() - 1000,  # Old timestamp
-        }))
+        metadata_path.write_text(
+            json.dumps(
+                {
+                    "pid": 99999999,  # Non-existent PID
+                    "host": socket.gethostname(),
+                    "owner_token": owner_token,
+                    "created_ts": time.time() - 1000,  # Old timestamp
+                }
+            )
+        )
 
         # Should be able to acquire despite stale lock
         lock = AsyncFileLock(lock_path, timeout_seconds=5, stale_timeout_seconds=1)

@@ -118,6 +118,33 @@ def _build_snapshot(tmp_path: Path) -> Path:
     return snapshot
 
 
+def test_copy_viewer_assets_excludes_runtime_bytecode(tmp_path: Path, monkeypatch) -> None:
+    package_root = tmp_path / "source-package"
+    assets_root = package_root / "viewer_assets"
+    (assets_root / "__pycache__").mkdir(parents=True)
+    (assets_root / "index.html").write_text("<html>source</html>", encoding="utf-8")
+    (assets_root / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"bytecode")
+    (assets_root / "orphan.pyo").write_bytes(b"bytecode")
+
+    monkeypatch.setattr(share, "__file__", str(package_root / "share.py"))
+    source_output = tmp_path / "source-output"
+    share.copy_viewer_assets(source_output)
+    assert (source_output / "viewer" / "index.html").is_file()
+    assert not list((source_output / "viewer").rglob("__pycache__"))
+    assert not list((source_output / "viewer").rglob("*.pyc"))
+    assert not list((source_output / "viewer").rglob("*.pyo"))
+
+    package_resources = Path(__file__).parents[1] / "src" / "mcp_agent_mail" / "viewer_assets"
+    monkeypatch.setattr(share, "__file__", str(tmp_path / "installed-package" / "share.py"))
+    monkeypatch.setattr(share.resources, "files", lambda _package: package_resources)
+    resource_output = tmp_path / "resource-output"
+    share.copy_viewer_assets(resource_output)
+    assert (resource_output / "viewer" / "index.html").is_file()
+    assert not list((resource_output / "viewer").rglob("__pycache__"))
+    assert not list((resource_output / "viewer").rglob("*.pyc"))
+    assert not list((resource_output / "viewer").rglob("*.pyo"))
+
+
 def _add_message_attestation(
     snapshot: Path, *, digest_override: str | None = None
 ) -> tuple[str, str]:

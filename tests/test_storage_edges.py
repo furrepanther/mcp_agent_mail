@@ -4,6 +4,8 @@ import base64
 import contextlib
 import json
 import os
+import secrets
+import socket
 import time
 from pathlib import Path
 
@@ -120,11 +122,21 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
 async def test_async_file_lock_recovers_stale(tmp_path, monkeypatch):
     monkeypatch.setenv("APP_ENVIRONMENT", "development")
     lock_path = tmp_path / ".archive.lock"
-    lock_path.touch()
+    owner_token = secrets.token_hex(16)
+    lock_path.write_text(owner_token, encoding="ascii")
     stale_time = time.time() - 120
     os.utime(lock_path, (stale_time, stale_time))
     metadata_path = tmp_path / f"{lock_path.name}.owner.json"
-    metadata_path.write_text(json.dumps({"pid": 999_999, "created_ts": stale_time}))
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "pid": 999_999,
+                "host": socket.gethostname(),
+                "owner_token": owner_token,
+                "created_ts": stale_time,
+            }
+        )
+    )
 
     lock = AsyncFileLock(lock_path, timeout_seconds=0.1, stale_timeout_seconds=1.0)
     async with lock:

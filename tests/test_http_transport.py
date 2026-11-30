@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import secrets
+import socket
 import time
 from pathlib import Path
 from typing import Any
@@ -140,6 +142,25 @@ async def test_http_readiness_endpoint(isolated_env):
 
 
 @pytest.mark.asyncio
+async def test_project_creation_form_and_validation_render_retained_template(isolated_env):
+    server = build_mcp_server()
+    settings = _config.get_settings()
+    app = build_http_app(settings, server)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+        form = await client.get("/mail/projects/new")
+        assert form.status_code == 200
+        assert "Create a Project" in form.text
+        assert 'name="human_key"' in form.text
+
+        invalid = await client.post(
+            "/mail/projects/new", data={"human_key": "relative/path"}
+        )
+        assert invalid.status_code == 400
+        assert "Project path must be an absolute directory path." in invalid.text
+
+
+@pytest.mark.asyncio
 async def test_http_lock_status_endpoint(isolated_env):
     server = build_mcp_server()
     settings = _config.get_settings()
@@ -148,9 +169,20 @@ async def test_http_lock_status_endpoint(isolated_env):
     storage_root = Path(settings.storage.root).expanduser().resolve()
     storage_root.mkdir(parents=True, exist_ok=True)
     lock_path = storage_root / ".archive.lock"
-    lock_path.touch()
+    owner_token = secrets.token_hex(16)
+    lock_path.write_text(owner_token, encoding="ascii")
     metadata_path = storage_root / ".archive.lock.owner.json"
-    metadata_path.write_text(json.dumps({"pid": 999_999, "created_ts": time.time() - 400}), encoding="utf-8")
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "pid": 999_999,
+                "host": socket.gethostname(),
+                "owner_token": owner_token,
+                "created_ts": time.time() - 400,
+            }
+        ),
+        encoding="utf-8",
+    )
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:

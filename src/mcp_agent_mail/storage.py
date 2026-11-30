@@ -24,7 +24,10 @@ import logging
 import os
 import random
 import re
+import secrets
+import socket
 import sys
+import tempfile
 import threading as _threading
 import time
 from collections.abc import Mapping
@@ -34,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Iterable, Sequence, TypeVar, cast
 
-from filelock import SoftFileLock, Timeout
+from filelock import FileLock, SoftFileLock, Timeout
 from git import Actor, Repo
 from git.objects.tree import Tree
 from PIL import Image
@@ -712,12 +715,18 @@ class AsyncFileLock:
         max_retries: int = 5,
     ) -> None:
         self._path = Path(path)
-        self._lock = SoftFileLock(str(self._path))
+        # Lock acquire/release run through separate asyncio.to_thread calls.
+        # filelock's default thread-local context can make release on another
+        # executor thread miss the descriptor acquired by the first thread,
+        # leaving an open FD to an unlinked lock file. Share the context across
+        # threads so the lifecycle remains correct when the executor hops.
+        self._lock = SoftFileLock(str(self._path), thread_local=False)
         self._timeout = float(timeout_seconds)
         self._stale_timeout = float(max(stale_timeout_seconds, 0.0))
         self._max_retries = max_retries
         self._pid = os.getpid()
         self._metadata_path = self._path.parent / f"{self._path.name}.owner.json"
+        self._owner_token: str | None = None
         self._held = False
         self._lock_key = str(self._path.resolve())
         self._acquisition_start: float | None = None
@@ -728,6 +737,109 @@ class AsyncFileLock:
         # Register for telemetry
         with _LOCK_INSTANCES_GUARD:
             _ACTIVE_LOCK_INSTANCES[id(self)] = self
+
+    def _make_reclaim_guard(self) -> FileLock:
+        """Build the per-lock cross-process guard used for owner transitions."""
+        lock_key = hashlib.sha256(str(self._path.resolve()).encode("utf-8")).hexdigest()
+        if hasattr(os, "getuid"):
+            uid = str(os.getuid())
+        else:
+            user = os.getenv("USERNAME", "unknown")
+            uid = hashlib.sha256(user.encode("utf-8")).hexdigest()[:16]
+        guard_root = Path(tempfile.gettempdir()) / f"mcp-agent-mail-lock-reclaim-{uid}"
+        guard_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if guard_root.is_symlink() or not guard_root.is_dir():
+            raise OSError("lock reclaim guard directory is not a real directory")
+        if hasattr(os, "getuid"):
+            if guard_root.stat().st_uid != os.getuid():
+                raise OSError("lock reclaim guard directory has a different owner")
+            guard_root.chmod(0o700)
+        return FileLock(str(guard_root / f"{lock_key}.guard"), thread_local=False)
+
+    def _try_acquire_guarded(self) -> bool:
+        """Try one nonblocking lock acquisition while serializing metadata."""
+        try:
+            guard = self._make_reclaim_guard()
+            guard.acquire(timeout=0)
+        except (OSError, Timeout):
+            return False
+
+        try:
+            try:
+                self._lock.acquire(timeout=0)
+            except Timeout:
+                return False
+
+            self._held = True
+            self._owner_token = secrets.token_hex(16)
+            try:
+                self._write_metadata()
+            except BaseException:
+                self._release_strict()
+                self._held = False
+                self._owner_token = None
+                raise
+            return True
+        finally:
+            with contextlib.suppress(Exception):
+                guard.release()
+
+    async def _try_acquire_guarded_async(self) -> bool:
+        """Finish a worker-thread acquisition even if the caller is cancelled."""
+        task = asyncio.create_task(_to_thread(self._try_acquire_guarded))
+        try:
+            return await asyncio.shield(task)
+        except BaseException:
+            with contextlib.suppress(BaseException):
+                await asyncio.shield(task)
+            raise
+
+    async def _wait_for_acquisition(self, attempt_timeout: float | None) -> bool:
+        deadline = (
+            time.monotonic() + attempt_timeout
+            if attempt_timeout is not None
+            else None
+        )
+        while True:
+            if await self._try_acquire_guarded_async():
+                return True
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                await asyncio.sleep(min(0.05, remaining))
+            else:
+                await asyncio.sleep(0.05)
+
+    def _remove_owned_metadata(self) -> bool:
+        """Remove only this acquisition's metadata while holding its guard."""
+        if self._owner_token is None:
+            return False
+        try:
+            guard = self._make_reclaim_guard()
+            guard.acquire(timeout=0)
+        except (OSError, Timeout):
+            return False
+        try:
+            try:
+                metadata = json.loads(self._metadata_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                return False
+            if (
+                not isinstance(metadata, dict)
+                or metadata.get("owner_token") != self._owner_token
+                or metadata.get("pid") != self._pid
+                or metadata.get("host") != socket.gethostname()
+            ):
+                return False
+            try:
+                self._metadata_path.unlink(missing_ok=True)
+            except OSError:
+                return False
+            return True
+        finally:
+            with contextlib.suppress(Exception):
+                guard.release()
 
     def __del__(self) -> None:
         # Destructors can run during interpreter teardown, after module
@@ -833,6 +945,7 @@ class AsyncFileLock:
         try:
             total_timeout = self._timeout if self._timeout > 0 else 60.0
             remaining = total_timeout
+            unbounded = self._timeout <= 0
 
             for attempt in range(self._max_retries + 1):
                 self._acquisition_attempts = attempt + 1
@@ -842,21 +955,20 @@ class AsyncFileLock:
                 # - Middle attempts: progressively longer
                 # - Last attempt: all remaining time
                 if attempt == 0:
-                    per_attempt_timeout = min(total_timeout * 0.1, 5.0)  # 10%, max 5s
+                    per_attempt_timeout = (
+                        None if unbounded else min(total_timeout * 0.1, 5.0)
+                    )  # 10%, max 5s
                 elif attempt == self._max_retries:
-                    per_attempt_timeout = remaining  # Use all remaining
+                    per_attempt_timeout = None if unbounded else remaining  # Use all remaining
                 else:
                     # Exponential growth: 0.5s, 1s, 2s, 4s, ...
-                    per_attempt_timeout = min(0.5 * (2 ** attempt), remaining)
+                    per_attempt_timeout = (
+                        None
+                        if unbounded
+                        else min(0.5 * (2 ** attempt), remaining)
+                    )
 
-                try:
-                    if self._timeout <= 0:
-                        await _to_thread(self._lock.acquire)
-                    else:
-                        await _to_thread(self._lock.acquire, per_attempt_timeout)
-                    self._held = True
-                    await _to_thread(self._write_metadata)
-
+                if await self._wait_for_acquisition(per_attempt_timeout):
                     # Log successful acquisition if it took retries
                     if attempt > 0:
                         elapsed = time.monotonic() - self._acquisition_start
@@ -870,45 +982,37 @@ class AsyncFileLock:
                         )
                     return None
 
-                except Timeout:
-                    elapsed = time.monotonic() - self._acquisition_start
-                    remaining = total_timeout - elapsed
+                elapsed = time.monotonic() - self._acquisition_start
+                remaining = total_timeout - elapsed
 
-                    if remaining <= 0 or attempt >= self._max_retries:
-                        # Final attempt failed - try one last stale cleanup
-                        cleaned = await _to_thread(self._cleanup_if_stale)
-                        if cleaned:
-                            # Stale lock was cleaned - try once more with short timeout
-                            try:
-                                await _to_thread(self._lock.acquire, 1.0)
-                                self._held = True
-                                await _to_thread(self._write_metadata)
-                                _logger.info(
-                                    "file_lock.acquired_after_stale_cleanup",
-                                    extra={"path": str(self._path)},
-                                )
-                                return None
-                            except Timeout:
-                                pass  # Fall through to timeout error
-                        raise TimeoutError(
-                            f"Timed out acquiring lock {self._path} after {elapsed:.2f}s "
-                            f"({attempt + 1} attempts). No stale owner detected."
-                        ) from None
-
-                    # Check for stale lock before retrying
+                if remaining <= 0 or attempt >= self._max_retries:
+                    # Final attempt failed - try one last liveness-verified cleanup.
                     cleaned = await _to_thread(self._cleanup_if_stale)
-                    if cleaned:
+                    if cleaned and await self._wait_for_acquisition(1.0):
                         _logger.info(
-                            "file_lock.stale_cleaned",
-                            extra={"path": str(self._path), "attempt": attempt + 1},
+                            "file_lock.acquired_after_stale_cleanup",
+                            extra={"path": str(self._path)},
                         )
-                        # Don't add backoff delay - immediately retry after cleanup
-                        continue
+                        return None
+                    raise TimeoutError(
+                        f"Timed out acquiring lock {self._path} after {elapsed:.2f}s "
+                        f"({attempt + 1} attempts). No verifiably reclaimable stale owner detected."
+                    ) from None
 
-                    # Add jittered backoff before retry (0.05s to 0.5s)
-                    backoff = min(0.05 * (2 ** attempt), 0.5)
-                    jitter = backoff * 0.25 * (2 * random.random() - 1)
-                    await asyncio.sleep(backoff + jitter)
+                # Check for stale lock before retrying.
+                cleaned = await _to_thread(self._cleanup_if_stale)
+                if cleaned:
+                    _logger.info(
+                        "file_lock.stale_cleaned",
+                        extra={"path": str(self._path), "attempt": attempt + 1},
+                    )
+                    # Don't add backoff delay - immediately retry after cleanup.
+                    continue
+
+                # Add jittered backoff before retry (0.05s to 0.5s).
+                backoff = min(0.05 * (2 ** attempt), 0.5)
+                jitter = backoff * 0.25 * (2 * random.random() - 1)
+                await asyncio.sleep(backoff + jitter)
 
         except BaseException:
             # Best-effort cleanup on any failure (including cancellation) to avoid leaking
@@ -926,20 +1030,15 @@ class AsyncFileLock:
                     # again as a safety net (idempotent)
                     await _to_thread(self._force_close_fd)
                 self._held = False
-                # Only unlink files if we confirmed the FD is closed (release
-                # succeeded or was force-closed).  This prevents unlinking a
-                # lock path while another process may have legitimately
-                # acquired it in between.
-                for cleanup_coro in (
-                    _to_thread(self._metadata_path.unlink, missing_ok=True),
-                    _to_thread(self._path.unlink, missing_ok=True),
-                ):
-                    task = asyncio.create_task(cleanup_coro)
-                    try:
-                        await asyncio.shield(task)
-                    except BaseException:
-                        with contextlib.suppress(Exception):
-                            await task
+                # SoftFileLock removes its lock path during release. Remove only
+                # our sidecar, and only while serialized against successors.
+                task = asyncio.create_task(_to_thread(self._remove_owned_metadata))
+                try:
+                    await asyncio.shield(task)
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await task
+                self._owner_token = None
 
             if self._loop_key is not None:
                 _PROCESS_LOCK_OWNERS.pop(self._loop_key, None)
@@ -956,64 +1055,94 @@ class AsyncFileLock:
             raise
 
     def _cleanup_if_stale(self) -> bool:
-        """Remove lock and metadata when the lock is stale.
+        """Remove a lock only after confirming its owner process is dead.
 
-        A lock is considered stale if EITHER:
-        1. The owning process no longer exists, OR
-        2. The lock age exceeds the stale timeout
-
-        This ensures locks are cleaned up promptly when either condition is met.
+        Age is diagnostic only: a live process may legitimately hold a lock
+        while doing slow work. Unknown or malformed owner metadata also fails
+        closed. Reclaimers serialize through a kernel-backed FileLock so two
+        contenders cannot both validate an old owner and unlink a successor's
+        lock path. Remove metadata before the lock path; unlinking the lock path
+        is the final operation because a successor may acquire it immediately.
         """
         if not self._path.exists():
             return False
-        now = time.time()
-        metadata: dict[str, Any] = {}
-        if self._metadata_path.exists():
-            try:
-                metadata = json.loads(self._metadata_path.read_text(encoding="utf-8"))
-            except Exception:
-                metadata = {}
-        pid_val = metadata.get("pid")
-        pid_int: int | None = None
-        if pid_val is not None:
-            with contextlib.suppress(Exception):
-                pid_int = int(pid_val)
-        owner_alive = self._pid_alive(pid_int) if pid_int else False
-        created_ts = metadata.get("created_ts")
-        age = None
-        if isinstance(created_ts, (int, float)):
-            age = now - float(created_ts)
-        else:
-            with contextlib.suppress(Exception):
-                age = now - self._path.stat().st_mtime
 
-        # Lock is stale if EITHER the owner is dead OR the age exceeds timeout
-        # Special case: if stale_timeout is 0, only check owner liveness (ignore age)
-        is_stale = False
-        if not owner_alive:
-            # Owner process is dead - lock is stale regardless of age
-            is_stale = True
-        elif self._stale_timeout > 0 and isinstance(age, (int, float)) and age >= self._stale_timeout:
-            # Lock is too old - stale regardless of owner status
-            # (only if stale_timeout > 0, otherwise age check is disabled)
-            is_stale = True
-
-        if not is_stale:
+        try:
+            guard = self._make_reclaim_guard()
+            guard.acquire(timeout=0)
+        except (OSError, Timeout):
+            # Reclamation is optional; inability to serialize must preserve the
+            # existing lock rather than risk admitting a second writer.
             return False
 
-        # Clean up stale lock
-        with contextlib.suppress(Exception):
-            self._path.unlink(missing_ok=True)
-        with contextlib.suppress(Exception):
-            self._metadata_path.unlink(missing_ok=True)
-        return True
+        try:
+            if not self._path.exists():
+                return False
+
+            try:
+                metadata = json.loads(self._metadata_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                return False
+            if not isinstance(metadata, dict):
+                return False
+            # PIDs are host-local. A lock on shared storage may belong to a
+            # process on another host whose PID happens not to exist here.
+            if metadata.get("host") != socket.gethostname():
+                return False
+            owner_token = metadata.get("owner_token")
+            if not isinstance(owner_token, str) or not owner_token:
+                return False
+            try:
+                lock_token = self._path.read_text(encoding="ascii")
+            except (OSError, UnicodeError):
+                return False
+            if not secrets.compare_digest(lock_token, owner_token):
+                return False
+
+            pid_val = metadata.get("pid")
+            try:
+                pid_int = int(pid_val)
+            except (TypeError, ValueError, OverflowError):
+                return False
+            if pid_int <= 0 or self._pid_alive(pid_int):
+                return False
+
+            try:
+                self._metadata_path.unlink(missing_ok=True)
+            except OSError:
+                return False
+            try:
+                self._path.unlink(missing_ok=True)
+            except OSError:
+                return False
+            return True
+        finally:
+            with contextlib.suppress(Exception):
+                guard.release()
 
     def _write_metadata(self) -> None:
+        if self._owner_token is None:
+            raise RuntimeError("lock owner token is missing")
         payload = {
             "pid": self._pid,
+            "host": socket.gethostname(),
+            "owner_token": self._owner_token,
             "created_ts": time.time(),
         }
-        self._metadata_path.write_text(json.dumps(payload), encoding="utf-8")
+        temporary_path = self._metadata_path.with_name(
+            f"{self._metadata_path.name}.{self._owner_token}.tmp"
+        )
+        try:
+            with self._path.open("r+b") as lock_file:
+                lock_file.seek(0)
+                lock_file.write(self._owner_token.encode("ascii"))
+                lock_file.truncate()
+                lock_file.flush()
+            temporary_path.write_text(json.dumps(payload), encoding="utf-8")
+            temporary_path.replace(self._metadata_path)
+        finally:
+            with contextlib.suppress(OSError):
+                temporary_path.unlink(missing_ok=True)
         return None
 
     async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: object) -> None:
@@ -1036,19 +1165,16 @@ class AsyncFileLock:
             if sys.platform == "win32":
                 await asyncio.sleep(0.01)
 
-            # Step 3: Clean up metadata file.  The lock file itself is already
-            # unlinked by SoftFileLock._release(); we only need to remove the
-            # metadata sidecar.  Redundant unlink of self._path is safe (missing_ok).
-            for cleanup_path in (self._metadata_path, self._path):
-                task = asyncio.create_task(
-                    _to_thread(cleanup_path.unlink, missing_ok=True)
-                )
-                try:
-                    await asyncio.shield(task)
-                except BaseException:
-                    with contextlib.suppress(Exception):
-                        await task
+            # Step 3: Remove only our metadata while serialized against a
+            # successor's guarded acquisition and metadata replacement.
+            task = asyncio.create_task(_to_thread(self._remove_owned_metadata))
+            try:
+                await asyncio.shield(task)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    await task
             self._held = False
+            self._owner_token = None
 
         # Clean up process-level locks
         if self._loop_key is not None:
@@ -1075,7 +1201,11 @@ class AsyncFileLock:
         # Try psutil first if available (most reliable cross-platform method)
         try:
             import psutil
-            return bool(psutil.pid_exists(pid))
+            try:
+                return bool(psutil.pid_exists(pid))
+            except Exception:
+                # If process state cannot be established, do not reclaim its lock.
+                return True
         except ImportError:
             pass
 
@@ -1092,10 +1222,11 @@ class AsyncFileLock:
                 if handle:
                     kernel32.CloseHandle(handle)
                     return True
-                return False
+                # Without a reliable invalid-PID error code, treat failure to
+                # inspect as unknown/live instead of deleting a possibly active lock.
+                return True
             except Exception:
-                # If ctypes fails, assume process doesn't exist
-                return False
+                return True
         else:
             # Unix/Linux/macOS: Use os.kill(pid, 0)
             try:
@@ -1106,7 +1237,9 @@ class AsyncFileLock:
                 # Process exists but we don't have permission to signal it
                 return True
             except OSError:
-                return False
+                # Only ProcessLookupError proves the PID is absent. Other OS
+                # errors leave owner state unknown, so stale cleanup must fail closed.
+                return True
             return True
 
 
@@ -1153,7 +1286,16 @@ def collect_lock_status(settings: Settings) -> dict[str, Any]:
 
     root = Path(settings.storage.root).expanduser().resolve()
     locks: list[dict[str, Any]] = []
-    summary = {"total": 0, "active": 0, "stale": 0, "metadata_missing": 0}
+    summary = {
+        "total": 0,
+        "active": 0,
+        "stale": 0,
+        "owner_unknown": 0,
+        "remote_owner": 0,
+        "generation_mismatch": 0,
+        "long_running": 0,
+        "metadata_missing": 0,
+    }
 
     if root.exists():
         now = time.time()
@@ -1181,18 +1323,51 @@ def collect_lock_status(settings: Settings) -> dict[str, Any]:
             metadata: dict[str, Any] = {}
             if metadata_present:
                 try:
-                    metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    parsed_metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed_metadata, dict):
+                        metadata = parsed_metadata
                 except Exception:
                     metadata = {}
             info["metadata"] = metadata
 
+            owner_host = metadata.get("host")
+            host_matches_local = owner_host == socket.gethostname()
+            info["owner_host"] = owner_host if isinstance(owner_host, str) else None
+            info["owner_host_matches_local"] = host_matches_local
+            owner_token = metadata.get("owner_token")
+            lock_token = ""
+            with contextlib.suppress(OSError, UnicodeError):
+                lock_token = lock_path.read_text(encoding="ascii")
+            generation_matches = (
+                isinstance(owner_token, str)
+                and bool(owner_token)
+                and secrets.compare_digest(lock_token, owner_token)
+            )
+            info["owner_generation_matches"] = generation_matches
             pid_val = metadata.get("pid")
             pid_int: int | None = None
             if pid_val is not None:
                 with contextlib.suppress(Exception):
                     pid_int = int(pid_val)
             info["owner_pid"] = pid_int
-            info["owner_alive"] = AsyncFileLock._pid_alive(pid_int) if pid_int else False
+            owner_known = (
+                host_matches_local
+                and generation_matches
+                and pid_int is not None
+                and pid_int > 0
+            )
+            info["owner_alive"] = AsyncFileLock._pid_alive(pid_int) if owner_known else False
+            info["owner_state"] = (
+                "alive"
+                if info["owner_alive"]
+                else "dead"
+                if owner_known
+                else "remote"
+                if isinstance(owner_host, str) and not host_matches_local
+                else "generation_mismatch"
+                if host_matches_local and pid_int is not None and pid_int > 0
+                else "unknown"
+            )
 
             created_ts = metadata.get("created_ts") if isinstance(metadata, dict) else None
             if isinstance(created_ts, (int, float)):
@@ -1205,17 +1380,15 @@ def collect_lock_status(settings: Settings) -> dict[str, Any]:
             stale_threshold = AsyncFileLock(lock_path)._stale_timeout
             info["stale_timeout_seconds"] = stale_threshold
             age_val = info.get("age_seconds")
-            # Lock is stale if EITHER the owner is dead OR the age exceeds timeout
-            # Special case: if stale_timeout is 0, only check owner liveness (ignore age)
-            is_stale = False
-            if bool(metadata):
-                if not info["owner_alive"]:
-                    # Owner process is dead - lock is stale
-                    is_stale = True
-                elif stale_threshold > 0 and isinstance(age_val, (int, float)) and age_val >= stale_threshold:
-                    # Lock is too old - stale
-                    # (only if stale_timeout > 0, otherwise age check is disabled)
-                    is_stale = True
+            age_exceeded = (
+                stale_threshold > 0
+                and isinstance(age_val, (int, float))
+                and age_val >= stale_threshold
+            )
+            info["age_threshold_exceeded"] = age_exceeded
+            # Age is visible to operators but cannot make a live or unknown
+            # owner stale. Only a valid PID confirmed absent is reclaimable.
+            is_stale = owner_known and not info["owner_alive"]
             info["stale_suspected"] = is_stale
 
             summary["total"] += 1
@@ -1224,6 +1397,14 @@ def collect_lock_status(settings: Settings) -> dict[str, Any]:
                 summary["stale"] += 1
             elif info["owner_alive"]:
                 summary["active"] += 1
+            elif info["owner_state"] == "remote":
+                summary["remote_owner"] += 1
+            elif info["owner_state"] == "generation_mismatch":
+                summary["generation_mismatch"] += 1
+            else:
+                summary["owner_unknown"] += 1
+            if age_exceeded and not is_stale:
+                summary["long_running"] += 1
             if not metadata_present:
                 summary["metadata_missing"] += 1
 

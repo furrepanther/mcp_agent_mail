@@ -26,6 +26,8 @@ Reference: mcp_agent_mail-aew
 from __future__ import annotations
 
 import asyncio
+import importlib
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastmcp import Client
@@ -755,12 +757,17 @@ async def test_renew_specific_reservation_by_id(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_force_release_stale_reservation(isolated_env):
-    """Force release a reservation held by an inactive agent.
+async def test_force_release_stale_reservation(isolated_env, monkeypatch):
+    """Force release a reservation after deterministic stale-signal evaluation."""
+    app_module = importlib.import_module("mcp_agent_mail.app")
+    collect_statuses = app_module._collect_file_reservation_statuses
+    simulated_now = datetime.now(timezone.utc) + timedelta(days=2)
 
-    Note: This test may skip if the reservation isn't considered stale
-    enough by the server's activity heuristics.
-    """
+    async def collect_as_stale(project, **kwargs):
+        kwargs["now"] = simulated_now
+        return await collect_statuses(project, **kwargs)
+
+    monkeypatch.setattr(app_module, "_collect_file_reservation_statuses", collect_as_stale)
     server = build_mcp_server()
     async with Client(server) as client:
         project_key = "/test/res/force"
@@ -792,31 +799,21 @@ async def test_force_release_stale_reservation(isolated_env):
         )
         agent2_name = agent2_result.data["name"]
 
-        # Try force release - may fail if agent1 is still considered active
-        try:
-            force_result = await client.call_tool(
-                "force_release_file_reservation",
-                {
-                    "project_key": project_key,
-                    "agent_name": agent2_name,
-                    "file_reservation_id": reservation_id,
-                    "note": "Force releasing for test",
-                    "notify_previous": True,
-                },
-            )
-            # If successful, verify the release
-            assert "released" in str(force_result.data).lower() or force_result.data
+        force_result = await client.call_tool(
+            "force_release_file_reservation",
+            {
+                "project_key": project_key,
+                "agent_name": agent2_name,
+                "file_reservation_id": reservation_id,
+                "note": "Force releasing for test",
+                "notify_previous": True,
+            },
+        )
+        assert force_result.data
 
-            # Verify database shows released
-            reservation = await get_file_reservation_from_db(reservation_id)
-            if reservation:
-                assert reservation["released_ts"] is not None
-        except Exception as e:
-            # Expected if agent is still considered active
-            error_str = str(e).lower()
-            if "still shows recent activity" in error_str or "refusing" in error_str:
-                pytest.skip("Reservation not stale enough for force release")
-            raise
+        reservation = await get_file_reservation_from_db(reservation_id)
+        assert reservation is not None
+        assert reservation["released_ts"] is not None
 
 
 # ============================================================================

@@ -17,7 +17,8 @@ Reference: mcp_agent_mail-kkp
 
 from __future__ import annotations
 
-import asyncio
+import importlib
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastmcp import Client
@@ -277,11 +278,20 @@ async def test_file_reservation_renew_persists_to_database(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_force_release_file_reservation_persists_to_database(isolated_env):
+async def test_force_release_file_reservation_persists_to_database(isolated_env, monkeypatch):
     """Verify force_release_file_reservation actually persists the release.
 
     This is the ORIGINAL BUG LOCATION where commit was outside the session context.
     """
+    app_module = importlib.import_module("mcp_agent_mail.app")
+    collect_statuses = app_module._collect_file_reservation_statuses
+    simulated_now = datetime.now(timezone.utc) + timedelta(days=2)
+
+    async def collect_as_stale(project, **kwargs):
+        kwargs["now"] = simulated_now
+        return await collect_statuses(project, **kwargs)
+
+    monkeypatch.setattr(app_module, "_collect_file_reservation_statuses", collect_as_stale)
     server = build_mcp_server()
     async with Client(server) as client:
         # Setup - create project and two agents
@@ -323,31 +333,18 @@ async def test_force_release_file_reservation_persists_to_database(isolated_env)
         before_state = await verify_file_reservation_in_db(reservation_id, expected_released=False)
         assert not before_state["is_released"], "Should not be released before force release"
 
-        # Wait a moment and simulate inactivity for the holder
-        await asyncio.sleep(0.1)
+        await client.call_tool(
+            "force_release_file_reservation",
+            {
+                "project_key": "/test/session/force",
+                "agent_name": releaser_name,
+                "file_reservation_id": reservation_id,
+                "notify_previous": False,
+            },
+        )
 
-        # Try force release - may fail if reservation is not stale enough
-        # In that case we accept that the function works as designed
-        try:
-            await client.call_tool(
-                "force_release_file_reservation",
-                {
-                    "project_key": "/test/session/force",
-                    "agent_name": releaser_name,
-                    "file_reservation_id": reservation_id,
-                    "notify_previous": False,
-                },
-            )
-
-            # If force release succeeded, verify it persisted
-            after_state = await verify_file_reservation_in_db(reservation_id, expected_released=True)
-            assert after_state["is_released"], "Force release should persist to database"
-        except Exception as e:
-            # If refused due to "still active", that's expected behavior
-            error_str = str(e).lower()
-            if "still shows recent activity" in error_str or "refusing forced release" in error_str:
-                pytest.skip("Reservation not stale enough for force release test")
-            raise
+        after_state = await verify_file_reservation_in_db(reservation_id, expected_released=True)
+        assert after_state["is_released"], "Force release should persist to database"
 
 
 # ============================================================================

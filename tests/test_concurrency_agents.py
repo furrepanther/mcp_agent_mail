@@ -873,10 +873,17 @@ class TestRaceConditions:
         rejected = [r for r in results if isinstance(r, Exception)]
         assert len(successful) == 1, f"Expected exactly one initial registration, got {results!r}"
         assert len(rejected) == num_attempts - 1
-        assert all(
-            "registration token" in str(error).lower()
-            or "registration_token" in str(error).lower()
+        unexpected_rejections = [
+            str(error)
             for error in rejected
+            if not (
+                "registration token" in str(error).lower()
+                or "registration_token" in str(error).lower()
+            )
+        ]
+        assert not unexpected_rejections, (
+            "Concurrent losers must fail only for missing registration credentials; "
+            f"unexpected errors: {unexpected_rejections!r}"
         )
 
         agent_ids = [r["id"] for r in successful]
