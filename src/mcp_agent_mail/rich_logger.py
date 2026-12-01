@@ -8,6 +8,7 @@ agent tool calls and system operations.
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
@@ -32,6 +33,35 @@ from rich.tree import Tree
 # Force truecolor to ensure vivid themes and consistent styling in real TTYs
 # and exec'd foreground runs; enable soft wrap for wide panels.
 console = Console(stderr=True, force_terminal=True, color_system="truecolor", soft_wrap=True)
+
+SENSITIVE_KEY_FRAGMENTS = (
+    "token",
+    "secret",
+    "password",
+    "authorization",
+    "api_key",
+    "apikey",
+    "access_key",
+    "private_key",
+)
+SENSITIVE_VALUE = "<redacted>"
+
+
+def _redact_sensitive_values(data: Any) -> Any:
+    if isinstance(data, dict):
+        redacted: dict[Any, Any] = {}
+        for key, value in data.items():
+            key_text = str(key).lower()
+            if any(fragment in key_text for fragment in SENSITIVE_KEY_FRAGMENTS):
+                redacted[key] = SENSITIVE_VALUE
+            else:
+                redacted[key] = _redact_sensitive_values(value)
+        return redacted
+    if isinstance(data, list):
+        return [_redact_sensitive_values(item) for item in data]
+    if isinstance(data, tuple):
+        return tuple(_redact_sensitive_values(item) for item in data)
+    return data
 
 
 @dataclass
@@ -66,7 +96,11 @@ class ToolCallContext:
 
 def _safe_json_format(data: Any, max_length: int = 2000) -> str:
     """Format data as JSON with truncation."""
-    json_str = json.dumps(data, indent=2, default=str, ensure_ascii=False)
+    try:
+        max_length = max(200, int(os.getenv("TOOLS_LOG_MAX_CHARS", str(max_length))))
+    except (TypeError, ValueError):
+        pass
+    json_str = json.dumps(_redact_sensitive_values(data), indent=2, default=str, ensure_ascii=False)
     if len(json_str) > max_length:
         json_str = json_str[:max_length] + "\n... (truncated)"
     return json_str

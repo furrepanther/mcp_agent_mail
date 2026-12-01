@@ -96,6 +96,17 @@ async def _ensure_initialized() -> None:
         except Exception:
             _logger.debug("litellm.env.bridge_failed")
 
+        base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+        api_base = os.environ.get("OPENAI_API_BASE", "").strip()
+        if base_url:
+            parsed = urlparse(base_url)
+            if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
+                raise RuntimeError(f"Refusing non-local OpenAI base URL: {base_url}")
+        if api_base and api_base != base_url:
+            parsed = urlparse(api_base)
+            if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
+                raise RuntimeError(f"Refusing non-local OpenAI API base URL: {api_base}")
+
         # Enable cache globally (in-memory or Redis) using LiteLLM's API
         if settings.llm.cache_enabled:
             with contextlib.suppress(Exception):
@@ -124,50 +135,74 @@ async def _ensure_initialized() -> None:
         _initialized = True
 
 
+def _default_model() -> str:
+    """Return the local caller-configured default model, with a stable fallback."""
+    default_model = get_settings().llm.default_model.strip()
+    return default_model or "gpt-4o-mini"
+
+
+def _provider_prefix(model: str) -> str:
+    """Return provider prefix for provider-qualified model strings."""
+    if "/" in model:
+        return model.split("/", 1)[0].strip().lower()
+    if ":" in model:
+        return model.split(":", 1)[0].strip().lower()
+    return ""
+
+
+def _is_local_router_model(model: str) -> bool:
+    provider = _provider_prefix(model)
+    if not provider:
+        return True
+    return provider in {"openai", "local", "local-router"}
+
+
 def _choose_best_available_model(preferred: str) -> str:
-    """Select a provider/model that is likely to be available based on configured API keys.
+    """Constrain caller requested model names to local inference models.
 
-    If a concrete provider is not implied by the preferred name (e.g. 'gpt-5-mini'),
-    pick a small, low-cost model for whatever provider keys are available.
+    This avoids provider-key driven cloud fallback paths. If a provider-qualified
+    model specifies a non-local provider, we route back to the configured local
+    default model so callers cannot silently switch lanes.
     """
-    env = os.environ
+    normalized = (preferred or "").strip()
+    if not normalized:
+        return _default_model()
 
-    # If the string already looks provider-qualified, leave it as-is
-    if "/" in preferred or ":" in preferred:
-        return preferred
+    normalized_l = normalized.lower()
+    provider = _provider_prefix(normalized_l)
+    provider_disallowed = {"gpt-5-mini", "gpt5-mini", "gpt-5m", "gpt-4o-mini"}
 
-    # Alias unsupported placeholder to sensible defaults by provider key presence
-    if env.get("OPENAI_API_KEY"):
-        return "gpt-4o-mini"
-    if env.get("GOOGLE_API_KEY"):
-        return "gemini-1.5-flash"
-    if env.get("ANTHROPIC_API_KEY"):
-        return "claude-3-haiku-20240307"
-    # Other providers as last resorts (strings accepted by LiteLLM)
-    if env.get("GROQ_API_KEY"):
-        return "groq/llama-3.1-70b-versatile"
-    if env.get("DEEPSEEK_API_KEY"):
-        return "deepseek/deepseek-chat"
-    if env.get("XAI_API_KEY"):
-        return "xai/grok-2-mini"
-    if env.get("OPENROUTER_API_KEY"):
-        # OpenRouter requires qualified model ids; choose a widely available one
-        return "openrouter/openai/gpt-4o-mini"
-    return preferred
+    if not _is_local_router_model(normalized_l):
+        return _default_model()
+
+    if provider in {"openai", "local", "local-router"}:
+        model_body = normalized_l
+        if "/" in normalized_l:
+            model_body = normalized_l.split("/", 1)[1]
+        elif ":" in normalized_l:
+            model_body = normalized_l.split(":", 1)[1]
+        if model_body in provider_disallowed:
+            return _default_model()
+        return normalized
+
+    if normalized_l in provider_disallowed:
+        return _default_model()
+
+    return normalized
 
 
 def _resolve_model_alias(name: str) -> str:
     """Map known placeholder or project-specific names to concrete provider models."""
-    normalized = (name or "").strip().lower()
-    if normalized in {"gpt-5-mini", "gpt5-mini", "gpt-5m", "gpt-4o-mini"}:
-        return _choose_best_available_model(normalized)
-    return name
+    normalized = (name or "").strip()
+    if not normalized:
+        return normalized
+    return _choose_best_available_model(normalized)
 
 async def complete_system_user(system: str, user: str, *, model: Optional[str] = None, temperature: Optional[float] = None, max_tokens: Optional[int] = None) -> LlmOutput:
     """Chat completion helper returning content.
 
-    Uses direct litellm.completion() calls. Falls back to alternative models
-    if the primary model fails and an alternative provider is available.
+    Uses direct litellm.completion() calls and keeps inference local by keeping
+    model choices constrained to local-router-safe names.
     """
     await _ensure_initialized()
     settings = get_settings()
@@ -187,14 +222,9 @@ async def complete_system_user(system: str, user: str, *, model: Optional[str] =
     resp: Any
     try:
         resp = await asyncio.to_thread(_call_completion, use_model)
-    except Exception as err:
-        # As a fallback, try with a provider-backed small model if available
-        alt_model = _choose_best_available_model(use_model)
-        if alt_model != use_model:
-            use_model = alt_model
-            resp = await asyncio.to_thread(_call_completion, use_model)
-        else:
-            raise err from None
+    except Exception:
+        # Never switch providers implicitly on failure. Cloud fallbacks are a policy violation.
+        raise
 
     # Normalize content across potential shapes
     content: str

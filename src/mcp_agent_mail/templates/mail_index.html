@@ -41,6 +41,12 @@
           <span class="font-medium">Search</span>
           <kbd class="px-2 py-1 bg-slate-100 dark:bg-slate-700 rounded text-xs border border-slate-300 dark:border-slate-600">/</kbd>
         </button>
+        <a href="/mail/projects/new"
+           class="inline-flex items-center gap-2 px-6 py-3 bg-gradient-to-r from-primary-600 to-purple-600 hover:from-primary-700 hover:to-purple-700 text-white rounded-xl shadow-md hover:shadow-lg transition-all duration-200 btn-magnetic"
+           data-tippy-content="Create a new project from an absolute path">
+          <i data-lucide="folder-plus" class="w-4 h-4"></i>
+          <span class="font-medium">Create Project</span>
+        </a>
         <button onclick="window.restartTutorial()"
                 class="inline-flex items-center gap-2 px-6 py-3 bg-gradient-to-r from-primary-600 to-purple-600 hover:from-primary-700 hover:to-purple-700 text-white rounded-xl shadow-md hover:shadow-lg transition-all duration-200 btn-magnetic"
                 data-tippy-content="Learn how Agent Mail works">
@@ -522,14 +528,13 @@
         </div>
       </div>
 
-      <button disabled
-              class="px-8 py-4 bg-slate-300 dark:bg-slate-700 text-slate-500 dark:text-slate-400 rounded-xl shadow-large flex items-center gap-3 opacity-70 cursor-not-allowed relative"
-              data-tippy-content="Coming soon - Create projects through the UI"
-              aria-label="Create Your First Project (Coming Soon)">
+      <a href="/mail/projects/new"
+         class="px-8 py-4 bg-gradient-to-r from-primary-600 to-purple-600 hover:from-primary-700 hover:to-purple-700 text-white rounded-xl shadow-large inline-flex items-center gap-3 transition-all duration-200 hover:shadow-xl"
+         data-tippy-content="Create a project from its absolute path"
+         aria-label="Create Your First Project">
         <i data-lucide="plus-circle" class="w-5 h-5"></i>
         <span>Create Your First Project</span>
-        <span class="absolute -top-2 -right-2 px-2 py-1 bg-amber-500 text-white text-xs font-bold rounded-full shadow-md">Coming Soon</span>
-      </button>
+      </a>
     </div>
   {% endif %}
 </div>
