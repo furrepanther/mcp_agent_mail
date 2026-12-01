@@ -3634,6 +3634,71 @@ def _call_local_agent_mail_tool(api_url: str, tool_name: str, arguments: dict[st
     return _parse_bridge_mcp_response(response.text)
 
 
+def _bridge_transport_result_summary(result: Any) -> dict[str, Any]:
+    """Return a bounded, body-free bridge status suitable for durable logs."""
+    if not isinstance(result, dict):
+        return {"result_type": type(result).__name__}
+
+    max_safe_integer = (1 << 63) - 1
+
+    def safe_count(value: Any) -> int | str:
+        if isinstance(value, bool):
+            return "invalid"
+        if isinstance(value, int):
+            return value if 0 <= value <= max_safe_integer else "invalid"
+        if isinstance(value, str) and len(value) <= 19 and value.strip().isdigit():
+            parsed = int(value.strip())
+            return parsed if parsed <= max_safe_integer else "invalid"
+        return "invalid"
+
+    def safe_text(value: Any, limit: int) -> str | None:
+        if not isinstance(value, str):
+            return None
+        return "".join(character for character in value if character.isprintable()).strip()[:limit]
+
+    summary: dict[str, Any] = {
+        key: safe_count(result.get(key, 0))
+        for key in ("processed", "delivered", "blocked", "retry", "failed")
+    }
+
+    safe_alerts: list[dict[str, Any]] = []
+    alerts = result.get("alerts")
+    if isinstance(alerts, list):
+        for alert in alerts[:25]:
+            if not isinstance(alert, dict):
+                continue
+            safe_alert: dict[str, Any] = {}
+            for key, limit in (("code", 80), ("severity", 32), ("operator_action", 200)):
+                value = safe_text(alert.get(key), limit)
+                if value is not None:
+                    safe_alert[key] = value
+            if "count" in alert:
+                safe_alert["count"] = safe_count(alert["count"])
+            record_ids = alert.get("record_ids")
+            if isinstance(record_ids, list):
+                safe_alert["record_ids"] = [
+                    record_id
+                    for record_id in record_ids
+                    if isinstance(record_id, int)
+                    and not isinstance(record_id, bool)
+                    and 0 <= record_id <= max_safe_integer
+                ][:25]
+            safe_alerts.append(safe_alert)
+    summary["alerts"] = safe_alerts
+    return summary
+
+
+def _bridge_transport_should_emit(
+    summary: dict[str, Any], previous_signature: str | None
+) -> tuple[bool, str]:
+    signature = json.dumps(summary, sort_keys=True, separators=(",", ":"))
+    delivered = summary.get("delivered", 0)
+    should_emit = signature != previous_signature or (
+        isinstance(delivered, int) and not isinstance(delivered, bool) and delivered > 0
+    )
+    return should_emit, signature
+
+
 def _scoped_bridge_peer_token(host_key: str) -> tuple[str, str]:
     normalized = "".join(character if character.isalnum() else "_" for character in host_key.strip()).strip("_")
     env_name = f"AGENT_MAIL_BRIDGE_PEER_TOKEN_{normalized.upper()}"
@@ -3713,6 +3778,8 @@ def mail_bridge_transport_loop(
 ) -> None:
     """Continuously push queued cross-system bridge deliveries to peers."""
     interval = max(1.0, min(300.0, float(interval_s)))
+    last_summary_signature: str | None = None
+    last_error_type: str | None = None
     while True:
         started = time.monotonic()
         try:
@@ -3728,10 +3795,26 @@ def mail_bridge_transport_loop(
                 },
                 timeout_s + 5.0,
             )
-            if not isinstance(result, dict) or int(result.get("processed", 0) or 0) > 0:
-                console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "result": result})
+            summary = _bridge_transport_result_summary(result)
+            should_emit, signature = _bridge_transport_should_emit(summary, last_summary_signature)
+            if should_emit or last_error_type is not None:
+                event = "bridge_transport_recovered" if last_error_type is not None else "bridge_transport_state"
+                console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "event": event, **summary})
+            last_summary_signature = signature
+            last_error_type = None
         except Exception as exc:
-            console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "error": str(exc)})
+            error_type = type(exc).__name__
+            if error_type != last_error_type:
+                console.print_json(
+                    data={
+                        "ts": datetime.now(timezone.utc).isoformat(),
+                        "event": "bridge_transport_error",
+                        "error_type": error_type,
+                        "message": "Local bridge flush failed; exception text is omitted to avoid logging request data.",
+                    }
+                )
+            last_summary_signature = None
+            last_error_type = error_type
         if once:
             return
         sleep_for = max(0.0, interval - (time.monotonic() - started))
