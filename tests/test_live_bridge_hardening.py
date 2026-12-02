@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
+from contextlib import asynccontextmanager
 
 import pytest
+import uvicorn
+from fastapi import FastAPI, Request
 from fastmcp import Client
 from fastmcp.exceptions import ToolError
 
@@ -325,6 +330,110 @@ async def test_unreachable_peer_retries_same_delivery_then_recovers(isolated_env
     assert len(calls) == 3
     assert {call["arguments"]["bridge_id"] for call in calls} == {delivery_id}
     assert len({call["arguments"]["bridge_dedupe_id"] for call in calls}) == 1
+
+
+@pytest.mark.asyncio
+async def test_live_peer_http_recovery_marks_durable_delivery_complete(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    listener.setblocking(False)
+    api_url = f"http://127.0.0.1:{port}/api/"
+    startup_complete = asyncio.Event()
+    received = []
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        startup_complete.set()
+        yield
+
+    peer_app = FastAPI(lifespan=lifespan)
+
+    @peer_app.post("/api/")
+    async def receive_bridge_call(request: Request):
+        payload = await request.json()
+        received.append(payload)
+        return {
+            "jsonrpc": "2.0",
+            "id": payload["id"],
+            "result": {"structuredContent": {"result": {"id": "primus-live-901"}}},
+        }
+
+    live_server = uvicorn.Server(
+        uvicorn.Config(
+            peer_app,
+            host="127.0.0.1",
+            port=port,
+            log_level="critical",
+            access_log=False,
+            ws="none",
+        )
+    )
+    serve_task = None
+    try:
+        async with Client(server) as client:
+            await setup(client)
+            await client.call_tool(
+                "upsert_bridge_peer",
+                {
+                    "host_key": "Primus",
+                    "api_url": api_url,
+                    "project_key": "/home/antigravity",
+                    "auth_token": TOKEN,
+                    "bridge_protocol_version": 1,
+                },
+            )
+            sent = await client.call_tool(
+                "send_message",
+                {
+                    "project_key": "/home/Antigravity",
+                    "sender_name": "PurpleCanyon",
+                    "to": ["RoseStone@Primus"],
+                    "subject": "Live HTTP recovery",
+                    "body_md": "Deliver through the restored loopback peer listener.",
+                },
+            )
+            delivery_id = sent.data["bridge_deliveries"][0]["bridge_id"]
+
+            # The port is reserved but not listening: the production HTTP client
+            # must record the connection refusal as a retry, not a delivery.
+            failed = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=3)
+            assert failed["retry"] == 1
+            assert failed["delivered"] == 0
+            assert "connection" in failed["results"][0]["last_error"].casefold()
+
+            listener.listen(16)
+            serve_task = asyncio.create_task(live_server.serve(sockets=[listener]))
+            await asyncio.wait_for(startup_complete.wait(), timeout=5)
+
+            recovered = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=3)
+            assert recovered["delivered"] == 1
+            assert recovered["results"][0]["transport_state"] == "delivered"
+            assert recovered["results"][0]["remote_message_id"] == "primus-live-901"
+
+            assert len(received) == 1
+            call = received[0]
+            assert call["method"] == "tools/call"
+            assert call["params"]["name"] == "bridge_receive_message"
+            assert call["params"]["arguments"]["bridge_id"] == delivery_id
+            assert call["params"]["arguments"]["peer_token"] == TOKEN
+    finally:
+        live_server.should_exit = True
+        if serve_task is not None:
+            try:
+                await asyncio.wait_for(serve_task, timeout=5)
+            except asyncio.TimeoutError:
+                live_server.force_exit = True
+                serve_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await serve_task
+        else:
+            listener.close()
+        with contextlib.suppress(OSError):
+            listener.close()
 
 
 @pytest.mark.asyncio
