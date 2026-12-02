@@ -869,6 +869,7 @@ def _setup_fts(connection: Any) -> None:
         "ALTER TABLE messages ADD COLUMN external_message_id VARCHAR(128) DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN external_project_key VARCHAR(255) DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN external_thread_id VARCHAR(128) DEFAULT NULL",
+        "ALTER TABLE messages ADD COLUMN external_transport_mailbox VARCHAR(128) DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN bridge_dedupe_id VARCHAR(255) DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN bridge_dedupe_scope VARCHAR(64) DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN bridge_revision_scope VARCHAR(64) DEFAULT NULL",
@@ -881,6 +882,8 @@ def _setup_fts(connection: Any) -> None:
         "ALTER TABLE agent_mail_bridge_deliveries ADD COLUMN message_revision INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE agent_mail_bridge_deliveries ADD COLUMN supersedes_message_id VARCHAR(128) DEFAULT NULL",
         "ALTER TABLE agent_mail_peers ADD COLUMN bridge_protocol_version INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE messages ADD COLUMN notification_state VARCHAR(24) DEFAULT 'not_requested'",
+        "ALTER TABLE messages ADD COLUMN notification_error VARCHAR(1024) DEFAULT ''",
     ]:
         _apply_add_column_migration(connection, migration_sql)
 

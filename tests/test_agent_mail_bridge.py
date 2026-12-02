@@ -14,6 +14,45 @@ from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.db import ensure_schema, get_session
 from mcp_agent_mail.models import AgentMailBridgeDelivery
 
+BRIDGE_TOKEN = "agent-mail-test-bridge-token-0123456789"
+BRIDGE_API_URL = "http://127.0.0.1:18766/api/"
+
+
+def _set_bridge_host(monkeypatch, host_key: str) -> tuple[str, str]:
+    local_owner = "PurpleCanyon" if host_key == "Datacube" else "RoseStone"
+    peer_host = "Primus" if host_key == "Datacube" else "Datacube"
+    monkeypatch.setenv("AGENT_MAIL_HOST_KEY", host_key)
+    monkeypatch.setenv("AGENT_MAIL_AGENT", local_owner)
+    monkeypatch.setenv("AGENT_MAIL_BRIDGE_AGENT_NAME", local_owner)
+    monkeypatch.setenv(f"AGENT_MAIL_BRIDGE_PEER_TOKEN_{peer_host.upper()}", BRIDGE_TOKEN)
+    return local_owner, peer_host
+
+
+@pytest.fixture(autouse=True)
+def canonical_bridge_identity_env(monkeypatch):
+    _set_bridge_host(monkeypatch, "Datacube")
+
+
+async def _upsert_peer(
+    client,
+    host_key: str,
+    *,
+    project_key: str | None = None,
+    bridge_protocol_version: int = 1,
+):
+    if project_key is None:
+        project_key = "/home/antigravity" if host_key == "Primus" else "/home/Antigravity"
+    return await client.call_tool(
+        "upsert_bridge_peer",
+        {
+            "host_key": host_key,
+            "api_url": BRIDGE_API_URL,
+            "project_key": project_key,
+            "auth_token": BRIDGE_TOKEN,
+            "bridge_protocol_version": bridge_protocol_version,
+        },
+    )
+
 
 def _tool_list(result):
     if hasattr(result, "structured_content") and isinstance(result.structured_content, dict):
@@ -25,7 +64,7 @@ def _tool_list(result):
 
 @pytest.mark.asyncio
 async def test_name_at_host_queues_remote_delivery(isolated_env, monkeypatch):
-    monkeypatch.setenv("AGENT_MAIL_HOST_KEY", "Datacube")
+    owner, _ = _set_bridge_host(monkeypatch, "Datacube")
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/Antigravity"})
@@ -35,7 +74,7 @@ async def test_name_at_host_queues_remote_delivery(isolated_env, monkeypatch):
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "RoseStone",
+                "name": owner,
             },
         )
 
@@ -43,8 +82,8 @@ async def test_name_at_host_queues_remote_delivery(isolated_env, monkeypatch):
             "send_message",
             {
                 "project_key": "/home/Antigravity",
-                "sender_name": "RoseStone",
-                "to": ["SwiftCat@Primus"],
+                "sender_name": owner,
+                "to": ["RoseStone@Primus"],
                 "subject": "Bridge smoke",
                 "body_md": "queued body",
                 "thread_id": "bridge-smoke",
@@ -56,22 +95,19 @@ async def test_name_at_host_queues_remote_delivery(isolated_env, monkeypatch):
         bridge = sent.data["bridge_deliveries"][0]
         assert bridge["source_host"] == "Datacube"
         assert bridge["dest_host"] == "Primus"
-        assert bridge["dest_agent"] == "SwiftCat"
+        assert bridge["dest_agent"] == "RoseStone"
         assert bridge["status"] == "queued"
 
         identities = await client.call_tool(
             "list_identities",
             {"project_key": "/home/Antigravity", "include_remote": True},
         )
-        assert any(
-            item["host_key"] == "Primus" and item["agent_name"] == "SwiftCat"
-            for item in identities.data["remote"]
-        )
+        assert identities.data["remote"] == []
 
 
 @pytest.mark.asyncio
 async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_thread(isolated_env, monkeypatch):
-    monkeypatch.setenv("AGENT_MAIL_HOST_KEY", "Datacube")
+    owner, _ = _set_bridge_host(monkeypatch, "Datacube")
     calls = []
 
     async def fake_call_bridge_peer_tool(**kwargs):
@@ -88,28 +124,21 @@ async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_th
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "RoseStone",
+                "name": owner,
             },
         )
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {
-                "host_key": "Primus",
-                "api_url": "http://127.0.0.1:18766/api/",
-                "project_key": "/peer-default-project",
-                "bridge_protocol_version": 1,
-            },
-        )
+        await _upsert_peer(client, "Primus")
         inbound = await client.call_tool(
             "bridge_receive_message",
             {
                 "project_key": "/home/Antigravity",
-                "to": ["RoseStone"],
+                "to": [owner],
                 "subject": "Remote work order",
                 "body_md": "Please verify the bridge reply path.",
                 "source_host": "Primus",
-                "source_agent": "SwiftCat",
+                "source_agent": "RoseStone",
                 "source_project_key": "/remote-origin-project",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "primus-42",
                 "external_thread_id": "primus-thread-42",
                 "bridge_dedupe_id": "primus:42:datacube",
@@ -122,7 +151,7 @@ async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_th
             {
                 "project_key": "/home/Antigravity",
                 "message_id": inbound.data["id"],
-                "sender_name": "RoseStone",
+                "sender_name": owner,
                 "body_md": reply_body,
             },
         )
@@ -132,14 +161,14 @@ async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_th
         assert replied.data["remote_delivery_state"] == "queued_remote"
         bridge = replied.data["bridge_deliveries"][0]
         assert bridge["dest_host"] == "Primus"
-        assert bridge["dest_agent"] == "SwiftCat"
+        assert bridge["dest_agent"] == "RoseStone"
         assert bridge["dest_project_key"] == "/remote-origin-project"
 
         flushed = await client.call_tool("flush_bridge_deliveries", {"dest_host": "Primus", "limit": 1})
         assert flushed.data["delivered"] == 1
         assert calls[0]["tool_name"] == "bridge_receive_message"
         args = calls[0]["arguments"]
-        assert args["to"] == ["SwiftCat"]
+        assert args["to"] == ["RoseStone"]
         assert args["project_key"] == "/remote-origin-project"
         assert args["body_md"] == reply_body
         assert args["external_thread_id"] == "primus-thread-42"
@@ -147,19 +176,14 @@ async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_th
 
 @pytest.mark.asyncio
 async def test_reply_to_bridged_message_without_remote_project_fails_closed(isolated_env, monkeypatch):
-    monkeypatch.setenv("AGENT_MAIL_HOST_KEY", "Datacube")
+    owner, _ = _set_bridge_host(monkeypatch, "Datacube")
     bridge_calls = []
-    error_types = []
 
     async def fake_call_bridge_peer_tool(**kwargs):
         bridge_calls.append(kwargs)
         return {"id": 4243}
 
-    def capture_tool_error(_tool_name, error):
-        error_types.append(error.error_type)
-
     monkeypatch.setattr(app_module, "_call_bridge_peer_tool", fake_call_bridge_peer_tool)
-    monkeypatch.setattr(app_module, "_record_tool_error", capture_tool_error)
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/Antigravity"})
@@ -169,67 +193,47 @@ async def test_reply_to_bridged_message_without_remote_project_fails_closed(isol
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "RoseStone",
+                "name": owner,
             },
         )
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {
-                "host_key": "Primus",
-                "api_url": "http://127.0.0.1:18766/api/",
-                "project_key": "/peer-default-project",
-                "bridge_protocol_version": 1,
-            },
-        )
-        inbound = await client.call_tool(
+        await _upsert_peer(client, "Primus")
+        failed = await client.call_tool_mcp(
             "bridge_receive_message",
             {
                 "project_key": "/home/Antigravity",
-                "to": ["RoseStone"],
+                "to": [owner],
                 "subject": "Remote work order without project provenance",
                 "body_md": "This input intentionally omits source_project_key.",
                 "source_host": "Primus",
-                "source_agent": "SwiftCat",
+                "source_agent": "RoseStone",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "primus-missing-project",
                 "external_thread_id": "primus-thread-missing-project",
                 "bridge_dedupe_id": "primus:missing-project:datacube",
             },
         )
-
-        before = await client.call_tool("list_bridge_deliveries", {"dest_host": "Primus"})
-        failed = await client.call_tool_mcp(
-            "reply_message",
-            {
-                "project_key": "/home/Antigravity",
-                "message_id": inbound.data["id"],
-                "sender_name": "RoseStone",
-                "body_md": "Do not route this reply to the peer default project.",
-            },
-        )
         error_text = " ".join(getattr(content, "text", "") for content in failed.content)
-        after = await client.call_tool("list_bridge_deliveries", {"dest_host": "Primus"})
-
         assert failed.isError is True
-        assert error_types == ["INVALID_REMOTE_PROVENANCE"]
-        assert "original remote project key" in error_text
-        assert before.data == []
-        assert after.data == []
+        assert "non-empty peer project key is required" in error_text
+        deliveries = await client.call_tool("list_bridge_deliveries", {"dest_host": "Primus"})
+        assert deliveries.data == []
         assert bridge_calls == []
 
 
 @pytest.mark.asyncio
 async def test_bridge_receive_preserves_remote_provenance(isolated_env, monkeypatch):
-    monkeypatch.setenv("AGENT_MAIL_HOST_KEY", "Primus")
+    owner, _ = _set_bridge_host(monkeypatch, "Primus")
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/antigravity"})
+        await _upsert_peer(client, "Datacube")
         registration = await client.call_tool(
             "register_agent",
             {
                 "project_key": "/home/antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "SwiftCat",
+                "name": owner,
             },
         )
         token = registration.data["registration_token"]
@@ -238,22 +242,23 @@ async def test_bridge_receive_preserves_remote_provenance(isolated_env, monkeypa
             "bridge_receive_message",
             {
                 "project_key": "/home/antigravity",
-                "to": ["SwiftCat"],
+                "to": [owner],
                 "subject": "Inbound",
                 "body_md": "from datacube",
                 "source_host": "Datacube",
-                "source_agent": "RoseStone",
+                "source_agent": "PurpleCanyon",
                 "source_project_key": "/home/Antigravity",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "11192",
                 "external_thread_id": "thread-1",
-                "bridge_dedupe_id": "datacube:11192:swiftcat",
+                "bridge_dedupe_id": "datacube:11192:rosestone",
                 "topic": "cross-system",
             },
         )
 
-        assert received.data["from"] == "RoseStone@Datacube"
+        assert received.data["from"] == "PurpleCanyon@Datacube"
         assert received.data["external_sender"]["host"] == "Datacube"
-        assert received.data["external_sender"]["name"] == "RoseStone"
+        assert received.data["external_sender"]["name"] == "PurpleCanyon"
         assert received.data["external_sender"]["project_key"] == "/home/Antigravity"
         assert received.data["attestation"]["status"] == "legacy_unattested"
         assert received.data["attestation"]["version"] == 0
@@ -262,28 +267,30 @@ async def test_bridge_receive_preserves_remote_provenance(isolated_env, monkeypa
             "fetch_inbox",
             {
                 "project_key": "/home/antigravity",
-                "agent_name": "SwiftCat",
+                "agent_name": owner,
                 "registration_token": token,
                 "include_bodies": True,
                 "topic": "cross-system",
             },
         )
         inbox_items = _tool_list(inbox)
-        assert inbox_items[0]["from"] == "AmberGrove"
-        assert inbox_items[0]["external_sender"]["name"] == "RoseStone"
+        assert inbox_items[0]["from"] == "PurpleCanyon@Datacube"
+        assert inbox_items[0]["external_sender"]["name"] == "PurpleCanyon"
         assert inbox_items[0]["external_sender"]["host"] == "Datacube"
 
         duplicate = await client.call_tool(
             "bridge_receive_message",
             {
                 "project_key": "/home/antigravity",
-                "to": ["SwiftCat"],
+                "to": [owner],
                 "subject": "Inbound",
                 "body_md": "from datacube",
                 "source_host": "Datacube",
-                "source_agent": "RoseStone",
+                "source_agent": "PurpleCanyon",
+                "source_project_key": "/home/Antigravity",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "11192",
-                "bridge_dedupe_id": "datacube:11192:swiftcat",
+                "bridge_dedupe_id": "datacube:11192:rosestone",
             },
         )
         assert duplicate.data["duplicate"] is True
@@ -292,6 +299,7 @@ async def test_bridge_receive_preserves_remote_provenance(isolated_env, monkeypa
 
 @pytest.mark.asyncio
 async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolated_env, monkeypatch):
+    owner, _ = _set_bridge_host(monkeypatch, "Primus")
     error_types = []
 
     def capture_tool_error(_tool_name, error):
@@ -301,26 +309,29 @@ async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolate
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/antigravity"})
+        await _upsert_peer(client, "Datacube")
         await client.call_tool(
             "register_agent",
             {
                 "project_key": "/home/antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "SwiftCat",
+                "name": owner,
             },
         )
         body = "exact UTF-8 body: cafe\u0301"
         digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
         args = {
             "project_key": "/home/antigravity",
-            "to": ["SwiftCat"],
+            "to": [owner],
             "subject": "Attested inbound",
             "body_md": body,
             "source_host": "Datacube",
-            "source_agent": "RoseStone",
+            "source_agent": "PurpleCanyon",
+            "source_project_key": "/home/Antigravity",
+            "peer_token": BRIDGE_TOKEN,
             "external_message_id": "attested-100",
-            "bridge_dedupe_id": "datacube:attested-100:swiftcat",
+            "bridge_dedupe_id": "datacube:attested-100:rosestone",
             "body_sha256": digest,
             "attestation_version": 1,
             "message_revision": 1,
@@ -344,7 +355,7 @@ async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolate
             {
                 **args,
                 "external_message_id": "attested-101",
-                "bridge_dedupe_id": "datacube:attested-101:swiftcat",
+                "bridge_dedupe_id": "datacube:attested-101:rosestone",
                 "body_md": revision_body,
                 "body_sha256": hashlib.sha256(revision_body.encode("utf-8")).hexdigest(),
                 "message_revision": 1,
@@ -375,7 +386,7 @@ async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolate
             {
                 **args,
                 "external_message_id": "attested-102",
-                "bridge_dedupe_id": "datacube:attested-102:swiftcat",
+                "bridge_dedupe_id": "datacube:attested-102:rosestone",
                 "body_md": revision_body,
                 "body_sha256": hashlib.sha256(revision_body.encode("utf-8")).hexdigest(),
                 "message_revision": 2,
@@ -391,7 +402,7 @@ async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolate
             {
                 **args,
                 "external_message_id": "attested-103",
-                "bridge_dedupe_id": "datacube:attested-103:swiftcat",
+                "bridge_dedupe_id": "datacube:attested-103:rosestone",
                 "body_md": conflicting_revision_body,
                 "body_sha256": hashlib.sha256(conflicting_revision_body.encode("utf-8")).hexdigest(),
                 "message_revision": 2,
@@ -408,7 +419,7 @@ async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolate
             {
                 **args,
                 "external_message_id": "late-revision",
-                "bridge_dedupe_id": "datacube:late-revision:swiftcat",
+                "bridge_dedupe_id": "datacube:late-revision:rosestone",
                 "body_md": late_revision_body,
                 "body_sha256": hashlib.sha256(late_revision_body.encode("utf-8")).hexdigest(),
                 "message_revision": 2,
@@ -421,7 +432,7 @@ async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolate
             {
                 **args,
                 "external_message_id": "late-root",
-                "bridge_dedupe_id": "datacube:late-root:swiftcat",
+                "bridge_dedupe_id": "datacube:late-root:rosestone",
                 "body_md": late_parent_body,
                 "body_sha256": hashlib.sha256(late_parent_body.encode("utf-8")).hexdigest(),
                 "message_revision": 1,
@@ -448,7 +459,7 @@ async def test_bridge_receive_attested_digest_is_verified_and_idempotent(isolate
             "bridge_receive_message",
             {
                 **args,
-                "bridge_dedupe_id": "datacube:bad-digest:swiftcat",
+                "bridge_dedupe_id": "datacube:bad-digest:rosestone",
                 "body_sha256": "0" * 64,
             },
         )
@@ -544,9 +555,11 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
 
 
 @pytest.mark.asyncio
-async def test_bridge_revision_lineage_is_scoped_to_project_and_remote_provenance(isolated_env):
+async def test_bridge_revision_lineage_is_scoped_to_project_and_remote_provenance(isolated_env, monkeypatch):
+    owner, _ = _set_bridge_host(monkeypatch, "Primus")
     server = build_mcp_server()
     async with Client(server) as client:
+        await _upsert_peer(client, "Datacube")
         for project_key in ("/home/alpha", "/home/beta"):
             await client.call_tool("ensure_project", {"human_key": project_key})
             await client.call_tool(
@@ -555,7 +568,7 @@ async def test_bridge_revision_lineage_is_scoped_to_project_and_remote_provenanc
                     "project_key": project_key,
                     "program": "codex",
                     "model": "gpt-5",
-                    "name": "SwiftCat",
+                    "name": owner,
                 },
             )
 
@@ -564,12 +577,13 @@ async def test_bridge_revision_lineage_is_scoped_to_project_and_remote_provenanc
             "bridge_receive_message",
             {
                 "project_key": "/home/alpha",
-                "to": ["SwiftCat"],
+                "to": [owner],
                 "subject": "Alpha history",
                 "body_md": first_body,
                 "source_host": "Datacube",
-                "source_agent": "RoseStone",
+                "source_agent": "PurpleCanyon",
                 "source_project_key": "/remote/alpha",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "shared-12655",
                 "bridge_dedupe_id": "datacube:alpha:shared-12655",
                 "body_sha256": hashlib.sha256(first_body.encode("utf-8")).hexdigest(),
@@ -583,12 +597,13 @@ async def test_bridge_revision_lineage_is_scoped_to_project_and_remote_provenanc
             "bridge_receive_message",
             {
                 "project_key": "/home/beta",
-                "to": ["SwiftCat"],
+                "to": [owner],
                 "subject": "Beta correction",
                 "body_md": beta_body,
                 "source_host": "Datacube",
-                "source_agent": "AmberGrove",
+                "source_agent": "PurpleCanyon",
                 "source_project_key": "/remote/beta",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "shared-12660",
                 "bridge_dedupe_id": "datacube:beta:shared-12660",
                 "body_sha256": hashlib.sha256(beta_body.encode("utf-8")).hexdigest(),
@@ -602,7 +617,7 @@ async def test_bridge_revision_lineage_is_scoped_to_project_and_remote_provenanc
         assert beta.data["attestation"]["supersedes_message_id"] == "shared-12655"
         assert beta.data["external_sender"] == {
             "host": "Datacube",
-            "name": "AmberGrove",
+            "name": "PurpleCanyon",
             "message_id": "shared-12660",
             "project_key": "/remote/beta",
             "thread_id": None,
@@ -611,9 +626,11 @@ async def test_bridge_revision_lineage_is_scoped_to_project_and_remote_provenanc
 
 
 @pytest.mark.asyncio
-async def test_bridge_dedupe_scope_prevents_cross_project_remote_collision(isolated_env):
+async def test_bridge_dedupe_scope_prevents_cross_project_remote_collision(isolated_env, monkeypatch):
+    owner, _ = _set_bridge_host(monkeypatch, "Primus")
     server = build_mcp_server()
     async with Client(server) as client:
+        await _upsert_peer(client, "Datacube")
         for project_key in ("/home/alpha", "/home/beta"):
             await client.call_tool("ensure_project", {"human_key": project_key})
             await client.call_tool(
@@ -622,7 +639,7 @@ async def test_bridge_dedupe_scope_prevents_cross_project_remote_collision(isola
                     "project_key": project_key,
                     "program": "codex",
                     "model": "gpt-5",
-                    "name": "SwiftCat",
+                    "name": owner,
                 },
             )
 
@@ -631,12 +648,13 @@ async def test_bridge_dedupe_scope_prevents_cross_project_remote_collision(isola
             "bridge_receive_message",
             {
                 "project_key": "/home/alpha",
-                "to": ["SwiftCat"],
+                "to": [owner],
                 "subject": "Alpha root",
                 "body_md": alpha_body,
                 "source_host": "Datacube",
-                "source_agent": "RoseStone",
+                "source_agent": "PurpleCanyon",
                 "source_project_key": "/remote/alpha",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "shared-12655",
                 "bridge_dedupe_id": "datacube:collision",
                 "body_sha256": hashlib.sha256(alpha_body.encode("utf-8")).hexdigest(),
@@ -650,12 +668,13 @@ async def test_bridge_dedupe_scope_prevents_cross_project_remote_collision(isola
             "bridge_receive_message",
             {
                 "project_key": "/home/beta",
-                "to": ["SwiftCat"],
+                "to": [owner],
                 "subject": "Beta correction",
                 "body_md": beta_body,
                 "source_host": "Datacube",
-                "source_agent": "RoseStone",
+                "source_agent": "PurpleCanyon",
                 "source_project_key": "/remote/beta",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "shared-12660",
                 "bridge_dedupe_id": "datacube:collision",
                 "body_sha256": hashlib.sha256(beta_body.encode("utf-8")).hexdigest(),
@@ -672,6 +691,7 @@ async def test_bridge_dedupe_scope_prevents_cross_project_remote_collision(isola
 
 @pytest.mark.asyncio
 async def test_bridge_receive_concurrent_idempotent_retry_rereads_scoped_duplicate(isolated_env, monkeypatch):
+    owner, _ = _set_bridge_host(monkeypatch, "Primus")
     server = build_mcp_server()
     original_create_message = app_module._create_message
     injected_race = False
@@ -686,13 +706,14 @@ async def test_bridge_receive_concurrent_idempotent_retry_rereads_scoped_duplica
 
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/antigravity"})
+        await _upsert_peer(client, "Datacube")
         await client.call_tool(
             "register_agent",
             {
                 "project_key": "/home/antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "SwiftCat",
+                "name": owner,
             },
         )
         monkeypatch.setattr(app_module, "_create_message", create_then_simulate_unique_race)
@@ -701,12 +722,13 @@ async def test_bridge_receive_concurrent_idempotent_retry_rereads_scoped_duplica
             "bridge_receive_message",
             {
                 "project_key": "/home/antigravity",
-                "to": ["SwiftCat"],
+                "to": [owner],
                 "subject": "Concurrent retry",
                 "body_md": body,
                 "source_host": "Datacube",
-                "source_agent": "RoseStone",
+                "source_agent": "PurpleCanyon",
                 "source_project_key": "/remote/antigravity",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "race-12665",
                 "bridge_dedupe_id": "datacube:race-12665",
                 "body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
@@ -720,11 +742,13 @@ async def test_bridge_receive_concurrent_idempotent_retry_rereads_scoped_duplica
 
 
 @pytest.mark.asyncio
-async def test_legacy_history_can_be_superseded_but_not_retroactively_attested(isolated_env):
+async def test_legacy_history_can_be_superseded_but_not_retroactively_attested(isolated_env, monkeypatch):
+    owner, _ = _set_bridge_host(monkeypatch, "Primus")
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/antigravity"})
-        for name in ("SwiftCat", "RoseStone"):
+        await _upsert_peer(client, "Datacube")
+        for name in (owner, "BlueLake"):
             await client.call_tool(
                 "register_agent",
                 {
@@ -738,13 +762,15 @@ async def test_legacy_history_can_be_superseded_but_not_retroactively_attested(i
             "bridge_receive_message",
             {
                 "project_key": "/home/antigravity",
-                "to": ["SwiftCat"],
+                "to": ["BlueLake"],
                 "subject": "Legacy 12655",
                 "body_md": "legacy body",
                 "source_host": "Datacube",
-                "source_agent": "RoseStone",
+                "source_agent": "PurpleCanyon",
+                "source_project_key": "/home/Antigravity",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "12655",
-                "bridge_dedupe_id": "datacube:12655:swiftcat",
+                "bridge_dedupe_id": "datacube:12655:bluelake",
             },
         )
         legacy_id = legacy.data["id"]
@@ -775,8 +801,8 @@ async def test_legacy_history_can_be_superseded_but_not_retroactively_attested(i
             "send_message",
             {
                 "project_key": "/home/antigravity",
-                "sender_name": "RoseStone",
-                "to": ["SwiftCat"],
+                "sender_name": owner,
+                "to": ["BlueLake"],
                 "subject": "Supersedes legacy 12655",
                 "body_md": "attested replacement",
                 "supersedes_message_id": legacy_id,
@@ -815,24 +841,16 @@ async def test_bridge_flush_refuses_source_body_mutated_after_queue(isolated_env
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "RoseStone",
+                "name": "PurpleCanyon",
             },
         )
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {
-                "host_key": "Primus",
-                "api_url": "http://127.0.0.1:18766/api/",
-                "project_key": "/home/antigravity",
-                "bridge_protocol_version": 1,
-            },
-        )
+        await _upsert_peer(client, "Primus")
         sent = await client.call_tool(
             "send_message",
             {
                 "project_key": "/home/Antigravity",
-                "sender_name": "RoseStone",
-                "to": ["SwiftCat@Primus"],
+                "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"],
                 "subject": "Queued body mutation",
                 "body_md": "original queued body",
             },
@@ -876,24 +894,16 @@ async def test_bridge_flush_blocks_attested_delivery_for_legacy_peer(isolated_en
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "RoseStone",
+                "name": "PurpleCanyon",
             },
         )
-        # The default protocol version is deliberately legacy/unknown.
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {
-                "host_key": "Primus",
-                "api_url": "http://127.0.0.1:18766/api/",
-                "project_key": "/home/antigravity",
-            },
-        )
+        await _upsert_peer(client, "Primus", bridge_protocol_version=0)
         await client.call_tool(
             "send_message",
             {
                 "project_key": "/home/Antigravity",
-                "sender_name": "RoseStone",
-                "to": ["SwiftCat@Primus"],
+                "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"],
                 "subject": "Attested must not downgrade",
                 "body_md": "attested body",
             },
@@ -925,7 +935,7 @@ async def test_flush_migrated_legacy_delivery_uses_legacy_wire_shape(isolated_en
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "RoseStone",
+                "name": "PurpleCanyon",
             },
         )
         await client.call_tool(
@@ -934,27 +944,21 @@ async def test_flush_migrated_legacy_delivery_uses_legacy_wire_shape(isolated_en
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "SwiftCat",
+                "name": "BlueLake",
             },
         )
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {
-                "host_key": "Primus",
-                "api_url": "http://127.0.0.1:18766/api/",
-                "project_key": "/home/antigravity",
-            },
-        )
+        await _upsert_peer(client, "Primus")
         legacy = await client.call_tool(
             "bridge_receive_message",
             {
                 "project_key": "/home/Antigravity",
-                "to": ["SwiftCat"],
+                "to": ["BlueLake"],
                 "subject": "Migrated legacy source",
                 "body_md": "legacy body",
                 "source_host": "Primus",
-                "source_agent": "SwiftCat",
+                "source_agent": "RoseStone",
                 "source_project_key": "/home/primus",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "legacy-1",
                 "bridge_dedupe_id": "primus:legacy-1",
             },
@@ -965,10 +969,10 @@ async def test_flush_migrated_legacy_delivery_uses_legacy_wire_shape(isolated_en
                     bridge_id="migrated-legacy-bridge",
                     local_message_id=legacy.data["id"],
                     source_host="Datacube",
-                    source_agent="RoseStone",
+                    source_agent="PurpleCanyon",
                     source_project_key="/home/Antigravity",
                     dest_host="Primus",
-                    dest_agent="SwiftCat",
+                    dest_agent="RoseStone",
                     dest_project_key="/home/antigravity",
                     status="queued",
                 )
@@ -998,7 +1002,7 @@ async def test_bridge_rejects_remote_export_of_cross_origin_supersession(isolate
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/Antigravity"})
-        for name in ("RoseStone", "SwiftCat"):
+        for name in ("PurpleCanyon",):
             await client.call_tool(
                 "register_agent",
                 {
@@ -1008,26 +1012,19 @@ async def test_bridge_rejects_remote_export_of_cross_origin_supersession(isolate
                     "name": name,
                 },
             )
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {
-                "host_key": "Primus",
-                "api_url": "http://127.0.0.1:18766/api/",
-                "project_key": "/home/primus",
-                "bridge_protocol_version": 1,
-            },
-        )
+        await _upsert_peer(client, "Primus", project_key="/home/primus")
         inbound_body = "remote attested root"
         inbound = await client.call_tool(
             "bridge_receive_message",
             {
                 "project_key": "/home/Antigravity",
-                "to": ["RoseStone"],
+                "to": ["PurpleCanyon"],
                 "subject": "Remote root",
                 "body_md": inbound_body,
                 "source_host": "Primus",
-                "source_agent": "SwiftCat",
+                "source_agent": "RoseStone",
                 "source_project_key": "/home/primus",
+                "peer_token": BRIDGE_TOKEN,
                 "external_message_id": "primus-12655",
                 "bridge_dedupe_id": "primus:12655",
                 "body_sha256": hashlib.sha256(inbound_body.encode("utf-8")).hexdigest(),
@@ -1039,8 +1036,8 @@ async def test_bridge_rejects_remote_export_of_cross_origin_supersession(isolate
             "send_message",
             {
                 "project_key": "/home/Antigravity",
-                "sender_name": "RoseStone",
-                "to": ["SwiftCat@Primus"],
+                "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"],
                 "subject": "Local correction",
                 "body_md": "local correction body",
                 "supersedes_message_id": inbound.data["id"],
@@ -1062,6 +1059,7 @@ async def test_bridge_rejects_remote_export_of_cross_origin_supersession(isolate
 
 @pytest.mark.asyncio
 async def test_bridge_receive_peer_token_enforced_when_configured(isolated_env):
+    owner = "PurpleCanyon"
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/home/antigravity"})
@@ -1071,24 +1069,22 @@ async def test_bridge_receive_peer_token_enforced_when_configured(isolated_env):
                 "project_key": "/home/antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "SwiftCat",
+                "name": owner,
             },
         )
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {"host_key": "Datacube", "display_name": "Datacube", "auth_token": "secret"},
-        )
+        await _upsert_peer(client, "Primus")
 
         with pytest.raises(ToolError):
             await client.call_tool(
                 "bridge_receive_message",
                 {
                     "project_key": "/home/antigravity",
-                    "to": ["SwiftCat"],
+                    "to": [owner],
                     "subject": "Inbound",
                     "body_md": "from datacube",
-                    "source_host": "Datacube",
+                    "source_host": "Primus",
                     "source_agent": "RoseStone",
+                    "source_project_key": "/home/antigravity",
                     "peer_token": "wrong",
                 },
             )
@@ -1097,15 +1093,16 @@ async def test_bridge_receive_peer_token_enforced_when_configured(isolated_env):
             "bridge_receive_message",
             {
                 "project_key": "/home/antigravity",
-                "to": ["SwiftCat"],
+                    "to": [owner],
                 "subject": "Inbound",
                 "body_md": "from datacube",
-                "source_host": "Datacube",
-                "source_agent": "RoseStone",
-                "peer_token": "secret",
+                "source_host": "Primus",
+                    "source_agent": "RoseStone",
+                    "source_project_key": "/home/antigravity",
+                    "peer_token": BRIDGE_TOKEN,
             },
         )
-        assert ok.data["from"] == "RoseStone@Datacube"
+        assert ok.data["from"] == "RoseStone@Primus"
 
 
 @pytest.mark.asyncio
@@ -1127,24 +1124,16 @@ async def test_flush_bridge_deliveries_pushes_to_configured_peer(isolated_env, m
                 "project_key": "/home/Antigravity",
                 "program": "codex",
                 "model": "gpt-5",
-                "name": "RoseStone",
+                "name": "PurpleCanyon",
             },
         )
-        await client.call_tool(
-            "upsert_bridge_peer",
-            {
-                "host_key": "Primus",
-                "api_url": "http://127.0.0.1:18766/api/",
-                "project_key": "/home/antigravity",
-                "bridge_protocol_version": 1,
-            },
-        )
+        await _upsert_peer(client, "Primus")
         sent = await client.call_tool(
             "send_message",
             {
                 "project_key": "/home/Antigravity",
-                "sender_name": "RoseStone",
-                "to": ["SwiftCat@Primus"],
+                "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"],
                 "subject": "Bridge flush",
                 "body_md": "deliver body",
                 "thread_id": "bridge-flush",
@@ -1164,11 +1153,11 @@ async def test_flush_bridge_deliveries_pushes_to_configured_peer(isolated_env, m
         assert calls[0]["tool_name"] == "bridge_receive_message"
         args = calls[0]["arguments"]
         assert args["project_key"] == "/home/antigravity"
-        assert args["to"] == ["SwiftCat"]
+        assert args["to"] == ["RoseStone"]
         assert args["source_host"] == "Datacube"
-        assert args["source_agent"] == "RoseStone"
+        assert args["source_agent"] == "PurpleCanyon"
         assert args["bridge_id"] == bridge_id
-        assert args["bridge_dedupe_id"] == f"Datacube:{local_message_id}:Primus:SwiftCat"
+        assert args["bridge_dedupe_id"] == f"Datacube:{local_message_id}:Primus:RoseStone"
         assert args["body_sha256"] == snapshot["body_sha256"]
         assert args["attestation_version"] == 1
         assert args["message_revision"] == 1

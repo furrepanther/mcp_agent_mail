@@ -29,7 +29,7 @@ from difflib import SequenceMatcher
 from functools import wraps
 from pathlib import Path
 from typing import Any, AsyncContextManager, Callable, Mapping, Optional, Protocol, cast
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlsplit
 import uuid
 
 import httpx
@@ -42,6 +42,16 @@ from sqlalchemy.orm import aliased
 
 from . import rich_logger
 from .config import Settings, get_settings
+from .bridge_identity import (
+    BridgeIdentityError,
+    configured_contract,
+    resolve_message_provenance,
+    validate_local_owner,
+    validate_local_project,
+    validate_message_agent,
+    validate_peer_host,
+    validate_peer_project,
+)
 from .db import (
     ensure_schema,
     get_engine,
@@ -59,6 +69,7 @@ from .models import (
     Agent,
     AgentLink,
     AgentMailBridgeDelivery,
+    AgentMailOperationalEvent,
     AgentMailPeer,
     AgentMailRemoteIdentity,
     FileReservation,
@@ -2107,6 +2118,11 @@ def _message_to_dict(message: Message, include_body: bool = True) -> dict[str, A
             "thread_id": getattr(message, "external_thread_id", None),
             "bridge_dedupe_id": getattr(message, "bridge_dedupe_id", None),
         }
+        transport_mailbox = getattr(message, "external_transport_mailbox", None)
+        if transport_mailbox:
+            data["external_sender"]["transport_mailbox"] = transport_mailbox
+    data["notification_state"] = getattr(message, "notification_state", "not_requested")
+    data["notification_error"] = getattr(message, "notification_error", "")
     if include_body:
         data["body_md"] = message.body_md
     return data
@@ -2161,17 +2177,32 @@ def _partition_bridge_recipients(recipients: Sequence[str], kind: str) -> tuple[
         host_key, agent_name = _split_bridge_recipient(item)
         if host_key is None:
             if agent_name:
+                try:
+                    validate_message_agent(agent_name, role="recipient")
+                except BridgeIdentityError as exc:
+                    raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
                 local.append(agent_name)
             continue
         if _is_local_bridge_host(host_key):
+            try:
+                validate_message_agent(agent_name or item, role="recipient")
+            except BridgeIdentityError as exc:
+                raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
             local.append(agent_name or item)
             continue
+        try:
+            contract = configured_contract()
+            validate_peer_host(host_key, contract)
+            validate_message_agent(agent_name or item, role="recipient")
+        except BridgeIdentityError as exc:
+            raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
         remote.append(
             {
                 "input": item,
                 "kind": kind,
-                "host_key": host_key,
+                "host_key": contract.peer_host,
                 "agent_name": agent_name or item,
+                "dest_project_key": contract.peer_project,
             }
         )
     return local, remote
@@ -2283,6 +2314,161 @@ def _bridge_outbound_peer_token(host_key: str) -> str:
         if value:
             return value
     return ""
+
+
+def _validate_bridge_api_url(api_url: str) -> None:
+    parsed = urlsplit(api_url.strip())
+    if (
+        parsed.scheme != "http"
+        or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+        or parsed.port is None
+        or parsed.path.rstrip("/") != "/api"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ToolExecutionError(
+            "BRIDGE_ENDPOINT_NOT_LOCAL",
+            "Peer API must use the local SSH-forwarded http loopback endpoint ending in /api/.",
+            recoverable=False,
+        )
+
+
+def _redact_peer_secret(value: str, token: str) -> str:
+    text_value = str(value or "")
+    if token:
+        text_value = text_value.replace(token, "[REDACTED]")
+    return text_value[:2048]
+
+
+def _operational_event_dict(event: AgentMailOperationalEvent) -> dict[str, Any]:
+    return {
+        "id": event.id,
+        "event_kind": event.event_kind,
+        "project_key": event.project_key,
+        "correlation_id": event.correlation_id,
+        "actor_agent": event.actor_agent,
+        "target_agent": event.target_agent,
+        "message_id": event.message_id,
+        "status": event.status,
+        "code": event.code,
+        "error_type": event.error_type,
+        "occurrences": event.occurrences,
+        "first_seen_ts": _iso(event.first_seen_ts),
+        "last_seen_ts": _iso(event.last_seen_ts),
+        "resolved_ts": _iso(event.resolved_ts) if event.resolved_ts else None,
+    }
+
+
+async def _record_operational_event(
+    *,
+    event_kind: str,
+    project_key: str,
+    code: str,
+    error_type: str = "",
+    actor_agent: str = "",
+    target_agent: str = "",
+    correlation_id: str = "",
+    message_id: int | None = None,
+) -> dict[str, Any]:
+    """Persist/deduplicate transport and contact failures without storing secrets."""
+    await ensure_schema()
+    stable_correlation = "" if event_kind == "bridge_receive" else correlation_id
+    identity = "|".join(
+        (
+            event_kind,
+            project_key,
+            stable_correlation,
+            actor_agent.casefold(),
+            target_agent.casefold(),
+            str(message_id or ""),
+            code,
+        )
+    )
+    event_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    for _ in range(2):
+        async with get_session() as session:
+            result = await session.execute(
+                select(AgentMailOperationalEvent).where(AgentMailOperationalEvent.event_key == event_key)
+            )
+            event = result.scalars().first()
+            now = _naive_utc()
+            if event is None:
+                event = AgentMailOperationalEvent(
+                    event_key=event_key,
+                    event_kind=event_kind,
+                    project_key=project_key,
+                    correlation_id=correlation_id,
+                    actor_agent=actor_agent,
+                    target_agent=target_agent,
+                    message_id=message_id,
+                    status="active",
+                    code=code,
+                    error_type=error_type[:128],
+                    occurrences=1,
+                    first_seen_ts=now,
+                    last_seen_ts=now,
+                )
+            else:
+                event.status = "active"
+                event.error_type = error_type[:128]
+                event.occurrences += 1
+                event.last_seen_ts = now
+                event.resolved_ts = None
+            session.add(event)
+            try:
+                await session.commit()
+                await session.refresh(event)
+                return _operational_event_dict(event)
+            except IntegrityError:
+                await session.rollback()
+    raise RuntimeError("could not persist deduplicated Agent Mail operational event")
+
+
+async def _resolve_operational_events(
+    *,
+    event_kind: str,
+    project_key: str,
+    actor_agent: str = "",
+    target_agent: str = "",
+    correlation_id: str = "",
+) -> int:
+    await ensure_schema()
+    async with get_session() as session:
+        stmt = select(AgentMailOperationalEvent).where(
+            AgentMailOperationalEvent.event_kind == event_kind,
+            AgentMailOperationalEvent.project_key == project_key,
+            AgentMailOperationalEvent.status == "active",
+        )
+        if actor_agent:
+            stmt = stmt.where(func.lower(AgentMailOperationalEvent.actor_agent) == actor_agent.lower())
+        if target_agent:
+            stmt = stmt.where(func.lower(AgentMailOperationalEvent.target_agent) == target_agent.lower())
+        if correlation_id:
+            stmt = stmt.where(AgentMailOperationalEvent.correlation_id == correlation_id)
+        events = (await session.execute(stmt)).scalars().all()
+        now = _naive_utc()
+        for event in events:
+            event.status = "resolved"
+            event.resolved_ts = now
+            event.last_seen_ts = now
+            session.add(event)
+        if events:
+            await session.commit()
+        return len(events)
+
+
+async def _set_message_notification_result(message_id: int, status: str, error: str = "") -> None:
+    await ensure_schema()
+    async with get_session() as session:
+        message = await session.get(Message, message_id)
+        if message is None:
+            raise NoResultFound(f"Message {message_id} disappeared before notification status was saved.")
+        message.notification_state = status
+        message.notification_error = error[:1024]
+        session.add(message)
+        await session.commit()
 
 
 def _parse_mcp_tool_payload(raw_text: str) -> Any:
@@ -4089,6 +4275,7 @@ async def _create_message(
     external_message_id: Optional[str] = None,
     external_project_key: Optional[str] = None,
     external_thread_id: Optional[str] = None,
+    external_transport_mailbox: Optional[str] = None,
     bridge_dedupe_id: Optional[str] = None,
     bridge_dedupe_scope: Optional[str] = None,
     bridge_revision_scope: Optional[str] = None,
@@ -4097,6 +4284,8 @@ async def _create_message(
     revision: Optional[int] = None,
     supersedes_message_id: object | None = None,
     derive_revision: bool = True,
+    notification_state: str = "not_requested",
+    notification_error: str = "",
 ) -> Message:
     if project.id is None:
         raise ValueError("Project must have an id before creating messages.")
@@ -4167,6 +4356,7 @@ async def _create_message(
             external_message_id=external_message_id,
             external_project_key=external_project_key,
             external_thread_id=external_thread_id,
+            external_transport_mailbox=external_transport_mailbox,
             bridge_dedupe_id=bridge_dedupe_id,
             bridge_dedupe_scope=bridge_dedupe_scope,
             bridge_revision_scope=bridge_revision_scope,
@@ -4174,6 +4364,8 @@ async def _create_message(
             attestation_version=normalized_attestation_version,
             revision=normalized_revision or 0,
             supersedes_message_id=normalized_supersedes,
+            notification_state=notification_state,
+            notification_error=notification_error,
             attachments=list(attachments),
         )
         session.add(message)
@@ -4333,24 +4525,6 @@ async def _queue_bridge_deliveries(
             host_key = recipient["host_key"].strip()
             agent_name = recipient["agent_name"].strip()
             dest_project_key = str(recipient.get("dest_project_key", "") or "").strip()
-            identity_result = await session.execute(
-                select(AgentMailRemoteIdentity).where(
-                    func.lower(AgentMailRemoteIdentity.host_key) == host_key.lower(),
-                    func.lower(AgentMailRemoteIdentity.agent_name) == agent_name.lower(),
-                    AgentMailRemoteIdentity.remote_project_key == "",
-                )
-            )
-            identity = identity_result.scalars().first()
-            if identity is None:
-                identity = AgentMailRemoteIdentity(
-                    host_key=host_key,
-                    agent_name=agent_name,
-                    remote_project_key="",
-                    status="discovered",
-                )
-            identity.last_seen_ts = now
-            identity.updated_ts = now
-            session.add(identity)
             bridge_seed = f"{source_host}:{project.human_key}:{local_message_id}:{host_key}:{agent_name}:{recipient.get('kind', 'to')}"
             bridge_id = hashlib.sha256(bridge_seed.encode("utf-8")).hexdigest()[:32]
             existing = await session.execute(
@@ -4425,7 +4599,7 @@ async def _flush_bridge_deliveries_once(
         stmt = (
             select(AgentMailBridgeDelivery)
             .outerjoin(Message, Message.id == AgentMailBridgeDelivery.local_message_id)
-            .where(AgentMailBridgeDelivery.status.in_([*list(wanted_statuses), "sending"]))
+            .where(AgentMailBridgeDelivery.status.in_([*wanted_statuses, "sending"]))
             .order_by(
                 case(
                     (func.lower(Message.importance).in_(["urgent", "high"]), 0),
@@ -4545,6 +4719,40 @@ async def _flush_bridge_deliveries_once(
                 processed += 1
                 continue
             remote_project_key = current.dest_project_key.strip() or peer.project_key.strip()
+            peer_token = _bridge_outbound_peer_token(peer.host_key)
+            try:
+                contract = configured_contract()
+                validate_local_owner(os.getenv("AGENT_MAIL_AGENT", ""), contract)
+                validate_peer_host(peer.host_key, contract)
+                validate_peer_project(peer.project_key, contract)
+                validate_peer_project(remote_project_key, contract)
+                _validate_bridge_api_url(peer.api_url)
+            except (BridgeIdentityError, ToolExecutionError):
+                blocked_error = "bridge peer identity, project, or loopback endpoint violates the canonical contract"
+                if current.status == "blocked" and current.last_error == blocked_error:
+                    continue
+                current.status = "blocked"
+                current.last_error = blocked_error
+                current.updated_ts = now
+                session.add(current)
+                await session.commit()
+                results.append({**_bridge_delivery_dict(current), "transport_state": "blocked"})
+                processed += 1
+                continue
+            if not peer.auth_token_hash or not peer_token or not hmac.compare_digest(
+                _hash_bridge_token(peer_token), peer.auth_token_hash
+            ):
+                blocked_error = "bridge peer authentication token is missing or does not match the configured peer"
+                if current.status == "blocked" and current.last_error == blocked_error:
+                    continue
+                current.status = "blocked"
+                current.last_error = blocked_error
+                current.updated_ts = now
+                session.add(current)
+                await session.commit()
+                results.append({**_bridge_delivery_dict(current), "transport_state": "blocked"})
+                processed += 1
+                continue
             if not remote_project_key:
                 blocked_error = "destination project_key is not configured"
                 if current.status == "blocked" and current.last_error == blocked_error:
@@ -4573,11 +4781,28 @@ async def _flush_bridge_deliveries_once(
                 processed += 1
                 continue
 
-            current.status = "sending"
-            current.attempts += 1
-            current.last_error = ""
-            current.updated_ts = now
-            session.add(current)
+            retryable_states = ["queued", "retry"] + (["blocked"] if include_blocked else [])
+            claim = _sa_update(AgentMailBridgeDelivery).where(
+                AgentMailBridgeDelivery.id == current.id,
+                _sa_or(
+                    AgentMailBridgeDelivery.status.in_(retryable_states),
+                    _sa_and(
+                        AgentMailBridgeDelivery.status == "sending",
+                        AgentMailBridgeDelivery.updated_ts <= stale_cutoff,
+                    ),
+                ),
+            ).values(
+                status="sending",
+                attempts=AgentMailBridgeDelivery.attempts + 1,
+                last_error="",
+                updated_ts=now,
+            )
+            claim_result = await session.execute(claim)
+            if claim_result.rowcount != 1:
+                await session.rollback()
+                continue
+            await session.flush()
+            await session.refresh(current)
             await session.commit()
             delivery_snapshot = _bridge_delivery_dict(current)
             peer_api_url = peer.api_url.strip()
@@ -4624,8 +4849,7 @@ async def _flush_bridge_deliveries_once(
                 }
             )
         peer_token = _bridge_outbound_peer_token(peer_host_key)
-        if peer_token:
-            args["peer_token"] = peer_token
+        args["peer_token"] = peer_token
 
         try:
             remote_payload = await _call_bridge_peer_tool(
@@ -4639,6 +4863,8 @@ async def _flush_bridge_deliveries_once(
             if isinstance(remote_payload, dict):
                 remote_message_id = str(remote_payload.get("id") or "")
                 duplicate = bool(remote_payload.get("duplicate"))
+            if not remote_message_id:
+                raise RuntimeError("peer response did not prove durable message receipt")
             async with get_session() as session:
                 current_result = await session.execute(
                     select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery.id)
@@ -4661,7 +4887,7 @@ async def _flush_bridge_deliveries_once(
             result_payload.update({"transport_state": "delivered", "duplicate": duplicate})
             results.append(result_payload)
         except Exception as exc:
-            error_text = str(exc)[:2048]
+            error_text = _redact_peer_secret(str(exc), peer_token)
             async with get_session() as session:
                 current_result = await session.execute(
                     select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery.id)
@@ -5307,7 +5533,13 @@ async def _list_inbox(
     messages: list[dict[str, Any]] = []
     for message, recipient_kind, sender_name in rows:
         payload = _message_to_dict(message, include_body=include_bodies)
-        payload["from"] = sender_name
+        external_sender_host = getattr(message, "external_sender_host", None)
+        external_sender_name = getattr(message, "external_sender_name", None)
+        payload["from"] = (
+            f"{external_sender_name}@{external_sender_host}"
+            if external_sender_host and external_sender_name
+            else sender_name
+        )
         payload["kind"] = recipient_kind
         messages.append(payload)
     return messages
@@ -7808,16 +8040,18 @@ def build_mcp_server() -> FastMCP:
                             .limit(500)
                         )
                         thread_rows = [(row[0], row[1]) for row in (await s.execute(stmt)).all()]
+                        message_ids = [m.id for m, _ in thread_rows if m.id is not None]
+                        recipient_names: set[str] = set()
+                        if message_ids:
+                            recipient_rows = await s.execute(
+                                select(Agent.name)
+                                .join(MessageRecipient, cast(Any, MessageRecipient.agent_id) == Agent.id)
+                                .where(cast(Any, MessageRecipient.message_id).in_(message_ids))
+                            )
+                            recipient_names.update(row[0] for row in recipient_rows.all() if row[0])
                     # collect participants (sender names and recipients)
                     participants: set[str] = {n for _m, n in thread_rows}
-                    message_ids = [m.id for m, _ in thread_rows if m.id is not None]
-                    if message_ids:
-                        recipient_rows = await s.execute(
-                            select(Agent.name)
-                            .join(MessageRecipient, cast(Any, MessageRecipient.agent_id) == Agent.id)
-                            .where(cast(Any, MessageRecipient.message_id).in_(message_ids))
-                        )
-                        participants.update({row[0] for row in recipient_rows.all() if row[0]})
+                    participants.update(recipient_names)
                     auto_ok_names.update(participants)
                 except Exception:
                     logger.exception("Failed to fetch thread participants for contact auto-allow (thread_id=%s)", thread_id)
@@ -8617,9 +8851,21 @@ def build_mcp_server() -> FastMCP:
         format: Optional[str] = None,
     ) -> dict[str, Any]:
         """Create or update a trusted Agent Mail peer without exposing stored tokens."""
-        normalized_host = host_key.strip()
-        if not normalized_host:
-            raise ToolExecutionError("INVALID_ARGUMENT", "host_key is required.", recoverable=True)
+        try:
+            contract = configured_contract()
+            validate_local_owner(os.getenv("AGENT_MAIL_AGENT", ""), contract)
+            validate_peer_host(host_key, contract)
+            validate_peer_project(project_key, contract)
+            _validate_bridge_api_url(api_url)
+        except BridgeIdentityError as exc:
+            raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
+        normalized_host = contract.peer_host
+        if auth_token is not None and len(auth_token) < 32:
+            raise ToolExecutionError(
+                "BRIDGE_TOKEN_TOO_SHORT",
+                "Bridge peer token must contain at least 32 characters.",
+                recoverable=False,
+            )
         if bridge_protocol_version is not None:
             try:
                 normalized_protocol_version = int(bridge_protocol_version)
@@ -8644,6 +8890,12 @@ def build_mcp_server() -> FastMCP:
                 select(AgentMailPeer).where(func.lower(AgentMailPeer.host_key) == normalized_host.lower())
             )
             peer = result.scalars().first()
+            if peer is None and not auth_token:
+                raise ToolExecutionError(
+                    "BRIDGE_TOKEN_REQUIRED",
+                    "A new peer cannot be enabled without a shared authentication token.",
+                    recoverable=False,
+                )
             if peer is None:
                 peer = AgentMailPeer(host_key=normalized_host, display_name=display_name or normalized_host)
                 peer.created_ts = now
@@ -8652,6 +8904,12 @@ def build_mcp_server() -> FastMCP:
             peer.project_key = project_key.strip()
             if auth_token:
                 peer.auth_token_hash = _hash_bridge_token(auth_token)
+            if enabled and not peer.auth_token_hash:
+                raise ToolExecutionError(
+                    "BRIDGE_AUTH_NOT_CONFIGURED",
+                    "An enabled bridge peer must have a configured authentication token.",
+                    recoverable=False,
+                )
             peer.enabled = enabled
             if normalized_protocol_version is not None:
                 peer.bridge_protocol_version = normalized_protocol_version
@@ -8678,8 +8936,15 @@ def build_mcp_server() -> FastMCP:
         format: Optional[str] = None,
     ) -> dict[str, Any]:
         """Register or refresh one remote identity discovered from a peer."""
+        try:
+            contract = configured_contract()
+            validate_peer_host(host_key, contract)
+            validate_peer_project(remote_project_key, contract)
+            validate_message_agent(agent_name, role="remote identity")
+        except BridgeIdentityError as exc:
+            raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
         identity = await _upsert_remote_identity_record(
-            host_key=host_key,
+            host_key=contract.peer_host,
             agent_name=agent_name,
             remote_project_key=remote_project_key,
             program=program,
@@ -8720,6 +8985,7 @@ def build_mcp_server() -> FastMCP:
         thread_id: Optional[str] = None,
         topic: Optional[str] = None,
         bridge_agent_name: Optional[str] = None,
+        transport_mailbox: Optional[str] = None,
         format: Optional[str] = None,
     ) -> dict[str, Any]:
         """Receive a message from a trusted peer while preserving remote provenance."""
@@ -8750,6 +9016,48 @@ def build_mcp_server() -> FastMCP:
             supersedes_message_id=supersedes_message_id,
         )
         await ensure_schema()
+        async def audit_rejection(code: str, error_type: str) -> None:
+            try:
+                await _record_operational_event(
+                    event_kind="bridge_receive",
+                    project_key=project.human_key,
+                    actor_agent=source_agent,
+                    target_agent=os.getenv("AGENT_MAIL_AGENT", ""),
+                    correlation_id=bridge_dedupe_id or external_message_id or "",
+                    code=code,
+                    error_type=error_type,
+                )
+            except Exception:
+                logger.exception("bridge.receive_failure_audit_failed", extra={"code": code})
+
+        try:
+            contract = configured_contract()
+            validate_peer_host(source_host, contract)
+            validate_peer_project(source_project_key, contract)
+            validate_local_project(project.human_key, contract)
+            validate_local_owner(os.getenv("AGENT_MAIL_AGENT", ""), contract)
+            validate_local_owner(
+                bridge_agent_name or os.getenv("AGENT_MAIL_BRIDGE_AGENT_NAME", contract.local_owner),
+                contract,
+            )
+            source_agent, transport_mailbox = resolve_message_provenance(
+                source_agent=source_agent,
+                source_host=source_host,
+                body_md=body_md,
+                transport_mailbox=transport_mailbox,
+                contract=contract,
+            )
+            if source_agent.casefold() != contract.peer_owner.casefold():
+                raise BridgeIdentityError(
+                    "BRIDGE_SOURCE_OWNER_MISMATCH",
+                    f"Authenticated peer messages must be authored by {contract.peer_owner}.",
+                )
+            for recipient in to:
+                validate_message_agent(recipient.strip(), role="recipient")
+        except BridgeIdentityError as exc:
+            await audit_rejection(exc.code, type(exc).__name__)
+            raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
+
         if project.id is None:
             raise ToolExecutionError("PROJECT_NOT_FOUND", "Project must be persisted before bridge receive.", recoverable=False)
         dedupe_key = bridge_dedupe_id or (
@@ -8771,118 +9079,124 @@ def build_mcp_server() -> FastMCP:
             if normalized_attestation_version == _ATTESTATION_VERSION and normalized_supersedes
             else None
         )
+        peer_error: tuple[str, str, str] | None = None
         async with get_session() as session:
             peer_result = await session.execute(
                 select(AgentMailPeer).where(func.lower(AgentMailPeer.host_key) == source_host.lower())
             )
             peer = peer_result.scalars().first()
-            if (
-                peer is not None
-                and peer.auth_token_hash
-                and (
-                    not peer_token
-                    or not hmac.compare_digest(_hash_bridge_token(peer_token), peer.auth_token_hash)
+            if peer is None or not peer.enabled or not peer.auth_token_hash:
+                peer_error = (
+                    "PEER_AUTHENTICATION_FAILED",
+                    "PeerAuthenticationFailed",
+                    "No enabled authenticated bridge peer is configured for this source host.",
                 )
-            ):
-                raise ToolExecutionError(
-                    "AUTHENTICATION_REQUIRED",
+            elif not peer_token or not hmac.compare_digest(_hash_bridge_token(peer_token), peer.auth_token_hash):
+                peer_error = (
+                    "PEER_AUTHENTICATION_FAILED",
+                    "PeerAuthenticationFailed",
                     "Invalid or missing peer_token for bridge_receive_message.",
-                    recoverable=True,
                 )
-            if dedupe_key:
-                assert dedupe_scope is not None
-                if normalized_attestation_version == 0 and not source_project_key:
-                    legacy_candidates = await _find_legacy_bridge_duplicates_without_source_project(
-                        session,
-                        project_id=project.id,
-                        dedupe_key=dedupe_key,
-                        source_host=source_host,
-                        source_agent=source_agent,
-                    )
-                    if len(legacy_candidates) > 1:
-                        raise ToolExecutionError(
-                            "BRIDGE_DEDUPE_PROVENANCE_AMBIGUOUS",
-                            "Legacy bridge retry omits source_project_key and matches multiple provenance records.",
-                            recoverable=False,
-                            data={"bridge_dedupe_id": dedupe_key},
+            else:
+                try:
+                    validate_peer_project(peer.project_key, contract)
+                except BridgeIdentityError as exc:
+                    peer_error = (exc.code, type(exc).__name__, str(exc))
+            if peer_error is None:
+                if dedupe_key:
+                    assert dedupe_scope is not None
+                    if normalized_attestation_version == 0 and not source_project_key:
+                        legacy_candidates = await _find_legacy_bridge_duplicates_without_source_project(
+                            session,
+                            project_id=project.id,
+                            dedupe_key=dedupe_key,
+                            source_host=source_host,
+                            source_agent=source_agent,
                         )
-                    existing_message = legacy_candidates[0] if legacy_candidates else None
-                else:
-                    existing_message = await _find_inbound_bridge_duplicate(
+                        if len(legacy_candidates) > 1:
+                            raise ToolExecutionError(
+                                "BRIDGE_DEDUPE_PROVENANCE_AMBIGUOUS",
+                                "Legacy bridge retry omits source_project_key and matches multiple provenance records.",
+                                recoverable=False,
+                                data={"bridge_dedupe_id": dedupe_key},
+                            )
+                        existing_message = legacy_candidates[0] if legacy_candidates else None
+                    else:
+                        existing_message = await _find_inbound_bridge_duplicate(
+                            session,
+                            project_id=project.id,
+                            dedupe_key=dedupe_key,
+                            dedupe_scope=dedupe_scope,
+                            source_host=source_host,
+                            source_agent=source_agent,
+                            source_project_key=source_project_key,
+                        )
+                    if existing_message is not None:
+                        return _bridge_duplicate_payload_or_error(
+                            existing_message,
+                            dedupe_key=dedupe_key,
+                            attestation_version=normalized_attestation_version,
+                            body_sha256=normalized_digest,
+                            revision=normalized_revision,
+                            supersedes_message_id=normalized_supersedes,
+                        )
+                if normalized_attestation_version == _ATTESTATION_VERSION and normalized_supersedes:
+                    previous_result = await session.execute(
+                        select(Message)
+                        .where(
+                            Message.project_id == project.id,
+                            func.lower(Message.external_sender_host) == source_host.lower(),
+                            func.lower(Message.external_sender_name) == source_agent.lower(),
+                            Message.external_project_key == source_project_key,
+                            Message.external_message_id == normalized_supersedes,
+                        )
+                        .order_by(Message.id.desc())
+                        .limit(1)
+                    )
+                    previous = previous_result.scalars().first()
+                    if previous is not None and normalized_revision <= int(getattr(previous, "revision", 0) or 0):
+                        raise ToolExecutionError(
+                            "NON_MONOTONIC_MESSAGE_REVISION",
+                            "The inbound revision must be greater than the superseded message revision.",
+                            recoverable=False,
+                            data={
+                                "supersedes_message_id": normalized_supersedes,
+                                "previous_revision": int(getattr(previous, "revision", 0) or 0),
+                                "message_revision": normalized_revision,
+                            },
+                        )
+                if revision_scope is not None:
+                    existing_revision = await _find_inbound_revision(
                         session,
-                        project_id=project.id,
-                        dedupe_key=dedupe_key,
-                        dedupe_scope=dedupe_scope,
-                        source_host=source_host,
-                        source_agent=source_agent,
-                        source_project_key=source_project_key,
-                    )
-                if existing_message is not None:
-                    return _bridge_duplicate_payload_or_error(
-                        existing_message,
-                        dedupe_key=dedupe_key,
-                        attestation_version=normalized_attestation_version,
-                        body_sha256=normalized_digest,
-                        revision=normalized_revision,
-                        supersedes_message_id=normalized_supersedes,
-                    )
-            if normalized_attestation_version == _ATTESTATION_VERSION and normalized_supersedes:
-                previous_result = await session.execute(
-                    select(Message)
-                    .where(
-                        Message.project_id == project.id,
-                        func.lower(Message.external_sender_host) == source_host.lower(),
-                        func.lower(Message.external_sender_name) == source_agent.lower(),
-                        Message.external_project_key == source_project_key,
-                        Message.external_message_id == normalized_supersedes,
-                    )
-                    .order_by(Message.id.desc())
-                    .limit(1)
-                )
-                previous = previous_result.scalars().first()
-                if previous is not None and normalized_revision <= int(getattr(previous, "revision", 0) or 0):
-                    raise ToolExecutionError(
-                        "NON_MONOTONIC_MESSAGE_REVISION",
-                        "The inbound revision must be greater than the superseded message revision.",
-                        recoverable=False,
-                        data={
-                            "supersedes_message_id": normalized_supersedes,
-                            "previous_revision": int(getattr(previous, "revision", 0) or 0),
-                            "message_revision": normalized_revision,
-                        },
-                    )
-            if revision_scope is not None:
-                existing_revision = await _find_inbound_revision(
-                    session,
-                    revision_scope=revision_scope,
-                    revision=normalized_revision,
-                )
-                if existing_revision is not None:
-                    return _revision_duplicate_payload_or_error(
-                        existing_revision,
                         revision_scope=revision_scope,
-                        attestation_version=normalized_attestation_version,
-                        body_sha256=normalized_digest,
                         revision=normalized_revision,
-                        supersedes_message_id=normalized_supersedes,
                     )
+                    if existing_revision is not None:
+                        return _revision_duplicate_payload_or_error(
+                            existing_revision,
+                            revision_scope=revision_scope,
+                            attestation_version=normalized_attestation_version,
+                            body_sha256=normalized_digest,
+                            revision=normalized_revision,
+                            supersedes_message_id=normalized_supersedes,
+                        )
+        if peer_error is not None:
+            code, error_type, message = peer_error
+            await audit_rejection(code, error_type)
+            raise ToolExecutionError(code, message, recoverable=False)
 
-        await _upsert_remote_identity_record(
-            host_key=source_host,
-            agent_name=source_agent,
-            remote_project_key=source_project_key,
-            status="active",
-        )
-        local_bridge_agent_name = bridge_agent_name or os.getenv("AGENT_MAIL_BRIDGE_AGENT_NAME", "AmberGrove")
-        bridge_agent = await _get_or_create_agent(
-            project,
-            local_bridge_agent_name,
-            "agent-mail-bridge",
-            "bridge",
-            f"Bridge receiver for {source_host}",
-            settings,
-        )
-        recipient_map = await _get_agents_batch(project, [item.strip() for item in to])
+        recipient_map = await _get_agents_batch_lenient(project, [item.strip() for item in to])
+        missing_recipients = [item.strip() for item in to if item.strip() not in recipient_map]
+        if missing_recipients:
+            await audit_rejection("BRIDGE_RECIPIENT_MISSING", "RecipientNotFound")
+            raise ToolExecutionError(
+                "BRIDGE_RECIPIENT_MISSING",
+                f"Bridge recipients are not registered in the canonical local project: {missing_recipients!r}.",
+                recoverable=False,
+            )
+
+        local_bridge_agent_name = contract.local_owner
+        bridge_agent = await _get_agent(project, local_bridge_agent_name)
         recipients = [(recipient_map[item.strip()], "to") for item in to]
         try:
             message = await _create_message(
@@ -8901,6 +9215,7 @@ def build_mcp_server() -> FastMCP:
                 external_message_id=external_message_id,
                 external_project_key=source_project_key,
                 external_thread_id=external_thread_id,
+                external_transport_mailbox=transport_mailbox,
                 bridge_dedupe_id=dedupe_key or None,
                 bridge_dedupe_scope=dedupe_scope,
                 bridge_revision_scope=revision_scope,
@@ -8909,6 +9224,7 @@ def build_mcp_server() -> FastMCP:
                 revision=normalized_revision,
                 supersedes_message_id=normalized_supersedes,
                 derive_revision=False,
+                notification_state="pending" if settings.notifications.enabled else "disabled",
             )
         except IntegrityError as exc:
             # A concurrent retry can pass the first lookup before another
@@ -9004,9 +9320,63 @@ def build_mcp_server() -> FastMCP:
                 "importance": importance,
                 "source_host": source_host,
             }
+            notification_failures: list[dict[str, str]] = []
             for agent in recipient_map.values():
-                with suppress(Exception):
+                try:
                     await emit_notification_signal(settings, project.slug, agent.name, message_meta)
+                except Exception as exc:
+                    error_type = type(exc).__name__
+                    try:
+                        event = await _record_operational_event(
+                            event_kind="notification",
+                            project_key=project.human_key,
+                            actor_agent=bridge_agent.name,
+                            target_agent=agent.name,
+                            correlation_id=str(message.id),
+                            message_id=message.id,
+                            code="NOTIFICATION_DELIVERY_FAILED",
+                            error_type=error_type,
+                        )
+                        event_id = str(event["id"] or "")
+                    except Exception:
+                        logger.exception(
+                            "bridge.notification_failure_audit_failed",
+                            extra={"message_id": message.id, "recipient": agent.name},
+                        )
+                        event_id = ""
+                    notification_failures.append(
+                        {"recipient": agent.name, "error_type": error_type, "event_id": event_id}
+                    )
+            notification_state = "failed" if notification_failures else "delivered"
+            notification_error = ",".join(
+                f"{item['recipient']}:{item['error_type']}" for item in notification_failures
+            )[:1024]
+            try:
+                await _set_message_notification_result(message.id, notification_state, notification_error)
+                message.notification_state = notification_state
+                message.notification_error = notification_error
+            except Exception:
+                logger.exception("bridge.notification_status_persist_failed", extra={"message_id": message.id})
+                notification_failures.append(
+                    {"recipient": "*", "error_type": "status_persist_failed", "event_id": ""}
+                )
+                message.notification_state = "status_persist_failed"
+                message.notification_error = "notification result could not be persisted"
+        else:
+            notification_failures = []
+            message.notification_state = "disabled"
+        payload["notification_state"] = message.notification_state
+        payload["notification_error"] = message.notification_error
+        payload["notification_failures"] = notification_failures
+        if notification_failures:
+            payload["alerts"] = [
+                {
+                    "severity": "error",
+                    "code": "BRIDGE_NOTIFICATION_NOT_CONFIRMED",
+                    "message": "The message is durable, but local notification delivery is not confirmed.",
+                    "failures": notification_failures,
+                }
+            ]
         _schedule_memory_fabric_mail_mirror(
             settings,
             project,
@@ -9083,6 +9453,40 @@ def build_mcp_server() -> FastMCP:
             f"{summary['retry']} retry, {summary['failed']} failed)."
         )
         return summary
+
+    @mcp.tool(name="list_agent_mail_operational_events")
+    @_instrument_tool(
+        "list_agent_mail_operational_events",
+        cluster=CLUSTER_MESSAGING,
+        capabilities={"messaging", "read"},
+        project_arg="project_key",
+    )
+    async def list_agent_mail_operational_events(
+        ctx: Context,
+        project_key: str,
+        event_kind: Optional[str] = None,
+        status: Optional[str] = "active",
+        limit: int = 100,
+        format: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """List durable bridge, notification, and contact-handshake failure events."""
+        project = await _get_project_by_identifier(project_key)
+        limit = max(1, min(1000, int(limit)))
+        await ensure_schema()
+        async with get_session() as session:
+            stmt = (
+                select(AgentMailOperationalEvent)
+                .where(AgentMailOperationalEvent.project_key == project.human_key)
+                .order_by(desc(AgentMailOperationalEvent.last_seen_ts))
+                .limit(limit)
+            )
+            if event_kind:
+                stmt = stmt.where(AgentMailOperationalEvent.event_kind == event_kind.strip())
+            if status:
+                stmt = stmt.where(AgentMailOperationalEvent.status == status.strip())
+            events = (await session.execute(stmt)).scalars().all()
+        await ctx.info(f"Listed {len(events)} Agent Mail operational event(s).")
+        return [_operational_event_dict(event) for event in events]
 
     @mcp.tool(
         name="purge_old_messages",
@@ -9507,7 +9911,7 @@ def build_mcp_server() -> FastMCP:
         ttl_seconds: int = 7 * 24 * 3600,
         registration_token: Optional[str] = None,
         # Optional quality-of-life flags; ignored by clients that don't pass them
-        register_if_missing: bool = True,
+        register_if_missing: bool = False,
         program: Optional[str] = None,
         model: Optional[str] = None,
         task_description: Optional[str] = None,
@@ -10496,7 +10900,7 @@ def build_mcp_server() -> FastMCP:
         # Aliases for compatibility
         agent_name: Optional[str] = None,
         to_agent: Optional[str] = None,
-        register_if_missing: bool = True,
+        register_if_missing: bool = False,
         program: Optional[str] = None,
         model: Optional[str] = None,
         task_description: Optional[str] = None,
@@ -10509,26 +10913,24 @@ def build_mcp_server() -> FastMCP:
         real_requester = (requester or agent_name or "").strip()
         real_target = (target or to_agent or "").strip()
         target_project_key = (to_project or "").strip()
-        if not real_requester or not real_target:
-            # Best-effort inference to honor "obvious intent"
+        project = await _get_project_by_identifier(project_key)
+
+        async def record_handshake_failure(code: str, error_type: str) -> None:
             try:
-                project = await _get_project_by_identifier(project_key)
-                # If requester missing and exactly one agent exists in project, assume that one
-                if not real_requester and project.id is not None:
-                    async with get_session() as s:
-                        rows = await s.execute(select(Agent.name).where(cast(Any, Agent.project_id) == project.id))
-                        names = [str(row[0]).strip() for row in rows.fetchall() if (row and row[0])]
-                    if len(names) == 1:
-                        real_requester = names[0]
-                # If target missing and exactly two agents exist, infer the other
-                if not real_target and project.id is not None:
-                    async with get_session() as s2:
-                        rows2 = await s2.execute(select(Agent.name).where(cast(Any, Agent.project_id) == project.id))
-                        names2 = [str(row[0]).strip() for row in rows2.fetchall() if (row and row[0])]
-                    if real_requester and len(names2) == 2 and real_requester in names2:
-                        real_target = next((n for n in names2 if n != real_requester), real_target)
+                await _record_operational_event(
+                    event_kind="contact_handshake",
+                    project_key=project.human_key,
+                    actor_agent=real_requester,
+                    target_agent=real_target,
+                    correlation_id=thread_id or "",
+                    code=code,
+                    error_type=error_type,
+                )
             except Exception:
-                pass
+                logger.exception("contact_handshake.failure_audit_failed", extra={"code": code})
+
+        if not real_requester or not real_target:
+            await record_handshake_failure("IDENTITY_ARGUMENT_REQUIRED", "InvalidHandshakeIdentity")
         if not real_requester or not real_target:
             raise ToolExecutionError(
                 "INVALID_ARGUMENT",
@@ -10554,18 +10956,37 @@ def build_mcp_server() -> FastMCP:
                 },
             )
 
+        try:
+            validate_message_agent(real_requester, role="requester")
+            validate_message_agent(real_target, role="target")
+        except BridgeIdentityError as exc:
+            await record_handshake_failure(exc.code, type(exc).__name__)
+            raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
+        if register_if_missing:
+            await record_handshake_failure("AUTO_REGISTRATION_DISABLED", "IdentityAutoRegistrationRejected")
+            raise ToolExecutionError(
+                "AUTO_REGISTRATION_DISABLED",
+                "Contact handshakes cannot create or guess Agent Mail identities; register and authenticate both identities first.",
+                recoverable=False,
+            )
+
         # Fast path: for same-project auto-accept handshakes (used heavily by send_message),
         # approve the AgentLink directly without generating extra "intro" messages.
         if auto_accept and not target_project_key and not (welcome_subject and welcome_body):
-            project = await _get_project_by_identifier(project_key)
-            a = await _authenticate_agent(
-                ctx,
-                project,
-                real_requester,
-                requester_registration_token,
-                token_param="requester_registration_token",
-                action="macro_contact_handshake requester approval",
-            )
+            try:
+                a = await _authenticate_agent(
+                    ctx,
+                    project,
+                    real_requester,
+                    requester_registration_token,
+                    token_param="requester_registration_token",
+                    action="macro_contact_handshake requester approval",
+                )
+            except Exception as exc:
+                await record_handshake_failure(
+                    getattr(exc, "error_type", "REQUESTER_AUTHENTICATION_FAILED"), type(exc).__name__
+                )
+                raise
             try:
                 b = await _authenticate_agent(
                     ctx,
@@ -10575,22 +10996,11 @@ def build_mcp_server() -> FastMCP:
                     token_param="target_registration_token",
                     action="macro_contact_handshake target approval",
                 )
-            except (NoResultFound, ToolExecutionError) as exc:
-                is_not_found = isinstance(exc, NoResultFound) or (
-                    isinstance(exc, ToolExecutionError) and exc.error_type == "NOT_FOUND"
+            except Exception as exc:
+                await record_handshake_failure(
+                    getattr(exc, "error_type", "TARGET_APPROVAL_FAILED"), type(exc).__name__
                 )
-                if is_not_found and register_if_missing and validate_agent_name_format(real_target):
-                    settings = get_settings()
-                    b = await _get_or_create_agent(
-                        project,
-                        real_target,
-                        program or "unknown",
-                        model or "unknown",
-                        task_description or "",
-                        settings,
-                    )
-                else:
-                    raise
+                raise
 
             if ttl_seconds < 60:
                 await ctx.info(
@@ -10658,16 +11068,29 @@ def build_mcp_server() -> FastMCP:
                 "to": b.name,
                 "to_project": project.human_key,
                 "status": "approved",
+                "approved": True,
                 "expires_ts": _iso(exp),
             }
-            return {"request": approved_payload, "response": approved_payload, "welcome_message": None}
+            await _resolve_operational_events(
+                event_kind="contact_handshake",
+                project_key=project.human_key,
+                actor_agent=real_requester,
+                target_agent=real_target,
+                correlation_id=thread_id or "",
+            )
+            return {
+                "status": "approved",
+                "request": approved_payload,
+                "response": approved_payload,
+                "welcome_message": None,
+            }
 
         from fastmcp.tools.tool import FunctionTool
 
         request_tool = cast(FunctionTool, cast(Any, request_contact))
         request_payload: dict[str, Any] = {
             "ctx": ctx,
-            "project_key": project_key,
+            "project_key": project.human_key,
             "from_agent": real_requester,
             "to_agent": real_target,
             "reason": reason,
@@ -10678,15 +11101,19 @@ def build_mcp_server() -> FastMCP:
             request_payload["registration_token"] = requester_registration_token
         if target_project_key:
             request_payload["to_project"] = target_project_key
-        if register_if_missing:
-            request_payload["register_if_missing"] = True
         if program:
             request_payload["program"] = program
         if model:
             request_payload["model"] = model
         if task_description:
             request_payload["task_description"] = task_description
-        request_tool_result = await request_tool.run(request_payload)
+        try:
+            request_tool_result = await request_tool.run(request_payload)
+        except Exception as exc:
+            await record_handshake_failure(
+                getattr(exc, "error_type", "CONTACT_REQUEST_FAILED"), type(exc).__name__
+            )
+            raise
         request_result = cast(dict[str, Any], request_tool_result.structured_content or {})
 
         response_result = None
@@ -10694,7 +11121,7 @@ def build_mcp_server() -> FastMCP:
             respond_tool = cast(FunctionTool, cast(Any, respond_contact))
             respond_payload: dict[str, Any] = {
                 "ctx": ctx,
-                "project_key": target_project_key or project_key,
+                "project_key": target_project_key or project.human_key,
                 "to_agent": real_target,
                 "from_agent": real_requester,
                 "accept": True,
@@ -10705,7 +11132,13 @@ def build_mcp_server() -> FastMCP:
                 respond_payload["registration_token"] = target_registration_token
             if target_project_key:
                 respond_payload["from_project"] = project_key
-            respond_tool_result = await respond_tool.run(respond_payload)
+            try:
+                respond_tool_result = await respond_tool.run(respond_payload)
+            except Exception as exc:
+                await record_handshake_failure(
+                    getattr(exc, "error_type", "CONTACT_RESPONSE_FAILED"), type(exc).__name__
+                )
+                raise
             response_result = cast(dict[str, Any], respond_tool_result.structured_content or {})
 
         welcome_result = None
@@ -10727,10 +11160,26 @@ def build_mcp_server() -> FastMCP:
                 )
                 welcome_result = cast(dict[str, Any], send_tool_result.structured_content or {})
             except ToolExecutionError as exc:
-                # surface but do not abort handshake
+                await record_handshake_failure(
+                    getattr(exc, "error_type", "WELCOME_MESSAGE_FAILED"), type(exc).__name__
+                )
                 await ctx.debug(f"macro_contact_handshake failed to send welcome: {exc}")
 
+        approved = bool(
+            response_result
+            and (response_result.get("approved") is True or response_result.get("status") == "approved")
+        )
+        handshake_status = "approved" if approved else "pending"
+        if approved:
+            await _resolve_operational_events(
+                event_kind="contact_handshake",
+            project_key=project.human_key,
+                actor_agent=real_requester,
+                target_agent=real_target,
+                correlation_id=thread_id or "",
+            )
         return {
+            "status": handshake_status,
             "request": request_result,
             "response": response_result,
             "welcome_message": welcome_result,

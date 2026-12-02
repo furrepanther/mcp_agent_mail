@@ -110,6 +110,7 @@ class Message(SQLModel, table=True):
     external_message_id: Optional[str] = Field(default=None, max_length=128)
     external_project_key: Optional[str] = Field(default=None, max_length=255)
     external_thread_id: Optional[str] = Field(default=None, max_length=128)
+    external_transport_mailbox: Optional[str] = Field(default=None, max_length=128)
     bridge_dedupe_id: Optional[str] = Field(default=None, max_length=255, index=True)
     # Hash of the receiving project plus remote provenance.  The same remote
     # dedupe token is valid in independent projects and sender lineages.
@@ -123,6 +124,8 @@ class Message(SQLModel, table=True):
     attestation_version: int = Field(default=0)
     revision: int = Field(default=0)
     supersedes_message_id: Optional[str] = Field(default=None, max_length=128)
+    notification_state: str = Field(default="not_requested", max_length=24)
+    notification_error: str = Field(default="", max_length=1024)
     attachments: list[dict[str, Any]] = Field(
         default_factory=list,
         sa_column=Column(JSON, nullable=False, server_default="[]"),
@@ -214,6 +217,33 @@ class AgentMailBridgeDelivery(SQLModel, table=True):
     read_ts: Optional[datetime] = Field(default=None)
     ack_ts: Optional[datetime] = Field(default=None)
     completed_ts: Optional[datetime] = Field(default=None)
+
+
+class AgentMailOperationalEvent(SQLModel, table=True):
+    """Deduplicated durable status for bridge and contact-handshake failures."""
+
+    __tablename__ = "agent_mail_operational_events"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_agent_mail_operational_event_key"),
+        Index("idx_agent_mail_operational_event_status", "status", "last_seen_ts"),
+        Index("idx_agent_mail_operational_event_scope", "event_kind", "project_key", "last_seen_ts"),
+    )
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    event_key: str = Field(max_length=64, index=True)
+    event_kind: str = Field(max_length=40, index=True)
+    project_key: str = Field(default="", max_length=255)
+    correlation_id: str = Field(default="", max_length=255)
+    actor_agent: str = Field(default="", max_length=128)
+    target_agent: str = Field(default="", max_length=128)
+    message_id: Optional[int] = Field(default=None, foreign_key="messages.id", index=True)
+    status: str = Field(default="active", max_length=16, index=True)
+    code: str = Field(max_length=96)
+    error_type: str = Field(default="", max_length=128)
+    occurrences: int = Field(default=1)
+    first_seen_ts: datetime = Field(default_factory=_utcnow_naive)
+    last_seen_ts: datetime = Field(default_factory=_utcnow_naive)
+    resolved_ts: Optional[datetime] = Field(default=None)
 
 
 class FileReservation(SQLModel, table=True):

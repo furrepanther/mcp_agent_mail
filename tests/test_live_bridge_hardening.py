@@ -1,0 +1,402 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from fastmcp import Client
+from fastmcp.exceptions import ToolError
+
+import mcp_agent_mail.app as app_module
+import mcp_agent_mail.storage as storage_module
+from mcp_agent_mail.app import ToolExecutionError, build_mcp_server
+
+TOKEN = "bridge-test-token-" + ("x" * 40)
+BODY = (
+    "<!-- ag-bridge-id: primus:test -->\n"
+    "Cross-system request from Primus agent \x60RoseStone\x60 to \x60PurpleCanyon\x60.\n"
+    "\nPlease review the authenticated request."
+)
+
+
+def configure(monkeypatch):
+    monkeypatch.setenv("AGENT_MAIL_HOST_KEY", "Datacube")
+    monkeypatch.setenv("AGENT_MAIL_AGENT", "PurpleCanyon")
+    monkeypatch.setenv("AGENT_MAIL_BRIDGE_AGENT_NAME", "PurpleCanyon")
+    monkeypatch.setenv("AGENT_MAIL_BRIDGE_PEER_TOKEN_PRIMUS", TOKEN)
+
+
+async def setup(client):
+    await client.call_tool("ensure_project", {"human_key": "/home/Antigravity"})
+    registration = await client.call_tool(
+        "register_agent",
+        {
+            "project_key": "/home/Antigravity",
+            "program": "codex-cli",
+            "model": "local-test",
+            "name": "PurpleCanyon",
+        },
+    )
+    await client.call_tool(
+        "upsert_bridge_peer",
+        {
+            "host_key": "Primus",
+            "api_url": "http://127.0.0.1:18766/api/",
+            "project_key": "/home/antigravity",
+            "auth_token": TOKEN,
+            "bridge_protocol_version": 1,
+        },
+    )
+    return registration.data["registration_token"]
+
+
+def receive_args(**overrides):
+    args = {
+        "project_key": "/home/Antigravity",
+        "to": ["PurpleCanyon"],
+        "subject": "Bridge test",
+        "body_md": BODY,
+        "source_host": "Primus",
+        "source_agent": "RoseStone",
+        "source_project_key": "/home/antigravity",
+        "external_message_id": "primus-test-1",
+        "bridge_dedupe_id": "primus:test:1",
+        "peer_token": TOKEN,
+    }
+    args.update(overrides)
+    return args
+
+
+def tool_rows(result):
+    structured = getattr(result, "structured_content", None)
+    if isinstance(structured, dict) and isinstance(structured.get("result"), list):
+        return structured["result"]
+    raw = getattr(result, "data", result)
+    if hasattr(raw, "root"):
+        raw = raw.root
+    values = list(raw) if not isinstance(raw, list) else raw
+    normalized = []
+    for value in values:
+        while hasattr(value, "root"):
+            value = value.root
+        if hasattr(value, "model_dump"):
+            value = value.model_dump()
+        normalized.append(value)
+    return normalized
+
+
+@pytest.mark.asyncio
+async def test_body_author_and_transport_mailbox_are_separate(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    async with Client(server) as client:
+        await setup(client)
+        result = await client.call_tool(
+            "bridge_receive_message",
+            receive_args(source_agent="TealCove", transport_mailbox=None),
+        )
+    assert result.data["from"] == "RoseStone@Primus"
+    assert result.data["external_sender"]["name"] == "RoseStone"
+    assert result.data["external_sender"]["transport_mailbox"] == "TealCove"
+
+
+@pytest.mark.asyncio
+async def test_tealcove_without_rosestone_body_is_audited_without_creating_mail(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    async with Client(server) as client:
+        await setup(client)
+        with pytest.raises(ToolError):
+            await client.call_tool(
+                "bridge_receive_message",
+                receive_args(body_md="Unattributed body", source_agent="TealCove"),
+            )
+        events = await client.call_tool(
+            "list_agent_mail_operational_events",
+            {"project_key": "/home/Antigravity", "status": "active"},
+        )
+        identities = await client.call_tool(
+            "list_identities", {"project_key": "/home/Antigravity", "include_remote": True}
+        )
+        from sqlalchemy import select
+
+        async with app_module.get_session() as session:
+            messages = await session.execute(select(app_module.Message))
+            assert messages.scalars().all() == []
+    rows = tool_rows(events)
+    assert len(rows) == 1
+    assert rows[0]["code"] == "BRIDGE_SOURCE_PROVENANCE_UNVERIFIABLE"
+    assert identities.data["remote"] == []
+
+
+@pytest.mark.asyncio
+async def test_bad_peer_token_is_audited_and_creates_no_remote_identity(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    async with Client(server) as client:
+        await setup(client)
+        with pytest.raises(ToolError):
+            await client.call_tool(
+                "bridge_receive_message",
+                receive_args(peer_token=None, external_message_id="invalid-auth"),
+            )
+        with pytest.raises(ToolError):
+            await client.call_tool(
+                "bridge_receive_message",
+                receive_args(peer_token=None, external_message_id="invalid-auth-retry"),
+            )
+        identities = await client.call_tool(
+            "list_identities", {"project_key": "/home/Antigravity", "include_remote": True}
+        )
+        events = await client.call_tool(
+            "list_agent_mail_operational_events",
+            {"project_key": "/home/Antigravity", "event_kind": "bridge_receive", "status": "active"},
+        )
+    assert identities.data["remote"] == []
+    rows = tool_rows(events)
+    assert len(rows) == 1
+    assert rows[0]["code"] == "PEER_AUTHENTICATION_FAILED"
+    assert rows[0]["occurrences"] == 2
+    assert rows[0]["occurrences"] == 2
+
+
+@pytest.mark.asyncio
+async def test_notification_failure_is_returned_and_persisted(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    monkeypatch.setenv("NOTIFICATIONS_ENABLED", "true")
+    server = build_mcp_server()
+
+    async def fail_notification(*_args, **_kwargs):
+        raise RuntimeError("notification sink unavailable")
+
+    monkeypatch.setattr(app_module, "emit_notification_signal", fail_notification)
+    async with Client(server) as client:
+        await setup(client)
+        result = await client.call_tool("bridge_receive_message", receive_args())
+        events = await client.call_tool(
+            "list_agent_mail_operational_events",
+            {"project_key": "/home/Antigravity", "event_kind": "notification", "status": "active"},
+        )
+    assert result.data["notification_state"] == "failed"
+    assert result.data["alerts"][0]["code"] == "BRIDGE_NOTIFICATION_NOT_CONFIRMED"
+    rows = tool_rows(events)
+    assert len(rows) == 1
+    assert rows[0]["message_id"] == result.data["id"]
+
+
+def test_remote_route_rejects_retired_identity_and_unknown_host(monkeypatch):
+    configure(monkeypatch)
+    with pytest.raises(ToolExecutionError) as retired:
+        app_module._partition_bridge_recipients(["SwiftCat@Primus"], "to")
+    assert retired.value.error_type == "BRIDGE_RETIRED_IDENTITY"
+    with pytest.raises(ToolExecutionError) as unknown:
+        app_module._partition_bridge_recipients(["RoseStone@Unconfigured"], "to")
+    assert unknown.value.error_type == "BRIDGE_PEER_HOST_MISMATCH"
+    with pytest.raises(ToolExecutionError) as transport:
+        app_module._partition_bridge_recipients(["TealCove"], "to")
+    assert transport.value.error_type == "BRIDGE_TRANSPORT_IDENTITY_MISUSED"
+    with pytest.raises(ToolExecutionError) as endpoint:
+        app_module._validate_bridge_api_url("https://example.com/api/")
+    assert endpoint.value.error_type == "BRIDGE_ENDPOINT_NOT_LOCAL"
+
+
+def test_async_file_lock_destructor_is_safe_during_module_teardown(tmp_path, monkeypatch):
+    lock = storage_module.AsyncFileLock(tmp_path / "shutdown.lock")
+    with storage_module._LOCK_INSTANCES_GUARD:
+        storage_module._ACTIVE_LOCK_INSTANCES.pop(id(lock), None)
+    monkeypatch.setattr(storage_module, "_LOCK_INSTANCES_GUARD", None)
+    monkeypatch.setattr(storage_module, "_ACTIVE_LOCK_INSTANCES", None)
+    lock.__del__()
+
+
+@pytest.mark.asyncio
+async def test_concurrent_flush_has_single_atomic_claim(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def slow_peer(**kwargs):
+        calls.append(kwargs)
+        started.set()
+        await release.wait()
+        return {"id": 511}
+
+    monkeypatch.setattr(app_module, "_call_bridge_peer_tool", slow_peer)
+    async with Client(server) as client:
+        await setup(client)
+        await client.call_tool(
+            "send_message",
+            {
+                "project_key": "/home/Antigravity",
+                "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"],
+                "subject": "Atomic claim",
+                "body_md": "One delivery.",
+            },
+        )
+        identities = await client.call_tool(
+            "list_identities", {"project_key": "/home/Antigravity", "include_remote": True}
+        )
+        assert identities.data["remote"] == []
+        first = asyncio.create_task(app_module._flush_bridge_deliveries_once(limit=1))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        second = await app_module._flush_bridge_deliveries_once(limit=1)
+        release.set()
+        result = await first
+    assert len(calls) == 1
+    assert second["processed"] == 0
+    assert result["delivered"] == 1
+
+
+@pytest.mark.asyncio
+async def test_outbound_flush_blocks_missing_peer_token(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    calls = []
+
+    async def should_not_send(**kwargs):
+        calls.append(kwargs)
+        return {"id": 999}
+
+    monkeypatch.setattr(app_module, "_call_bridge_peer_tool", should_not_send)
+    async with Client(server) as client:
+        await setup(client)
+        await client.call_tool(
+            "send_message",
+            {
+                "project_key": "/home/Antigravity",
+                "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"],
+                "subject": "No unauthenticated attempt",
+                "body_md": "A tokenless route must stop locally.",
+            },
+        )
+        for name in (
+            "AGENT_MAIL_BRIDGE_PEER_TOKEN_PRIMUS",
+            "ANTIGRAVITY_AGENT_MAIL_BRIDGE_PEER_TOKEN_PRIMUS",
+            "AGENT_MAIL_BRIDGE_PEER_TOKEN",
+            "ANTIGRAVITY_AGENT_MAIL_BRIDGE_PEER_TOKEN",
+        ):
+            monkeypatch.delenv(name, raising=False)
+        result = await app_module._flush_bridge_deliveries_once(limit=1)
+
+    assert result["blocked"] == 1
+    assert result["delivered"] == 0
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_unreachable_peer_retries_same_delivery_then_recovers(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    calls = []
+    outcomes = [ConnectionError("peer tunnel unavailable"), {}, {"id": 512}]
+
+    async def flaky_peer(**kwargs):
+        calls.append(kwargs)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(app_module, "_call_bridge_peer_tool", flaky_peer)
+    async with Client(server) as client:
+        await setup(client)
+        sent = await client.call_tool(
+            "send_message",
+            {
+                "project_key": "/home/Antigravity",
+                "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"],
+                "subject": "Recovery",
+                "body_md": "Retry the same durable delivery.",
+            },
+        )
+        delivery_id = sent.data["bridge_deliveries"][0]["bridge_id"]
+        first = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=3)
+        false_success = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=3)
+        recovered = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=3)
+
+    assert first["retry"] == 1
+    assert "peer tunnel unavailable" in first["results"][0]["last_error"]
+    assert false_success["retry"] == 1
+    assert recovered["delivered"] == 1
+    assert len(calls) == 3
+    assert {call["arguments"]["bridge_id"] for call in calls} == {delivery_id}
+    assert len({call["arguments"]["bridge_dedupe_id"] for call in calls}) == 1
+
+
+@pytest.mark.asyncio
+async def test_contact_approval_failure_is_durable_without_creating_link(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    async with Client(server) as registrar:
+        requester_token = await setup(registrar)
+        await registrar.call_tool(
+            "register_agent",
+            {
+                "project_key": "/home/Antigravity",
+                "program": "codex-cli",
+                "model": "local-test",
+                "name": "TealEagle",
+            },
+        )
+    async with Client(server) as client:
+        with pytest.raises(ToolError):
+            await client.call_tool(
+                "macro_contact_handshake",
+                {
+                    "project_key": "/home/Antigravity",
+                    "requester": "PurpleCanyon",
+                    "target": "TealEagle",
+                    "auto_accept": True,
+                    "requester_registration_token": requester_token,
+                },
+            )
+        events = await client.call_tool(
+            "list_agent_mail_operational_events",
+            {"project_key": "/home/Antigravity", "event_kind": "contact_handshake", "status": "active"},
+        )
+        from sqlalchemy import select
+
+        async with app_module.get_session() as session:
+            links = await session.execute(select(app_module.AgentLink))
+            assert links.scalars().all() == []
+    rows = tool_rows(events)
+    assert len(rows) == 1
+    assert rows[0]["target_agent"] == "TealEagle"
+
+
+@pytest.mark.asyncio
+async def test_contact_handshake_reports_target_approval_result(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    async with Client(server) as registrar:
+        requester_token = await setup(registrar)
+        target_result = await registrar.call_tool(
+            "register_agent",
+            {
+                "project_key": "/home/Antigravity",
+                "program": "codex-cli",
+                "model": "local-test",
+                "name": "TealEagle",
+            },
+        )
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "macro_contact_handshake",
+            {
+                "project_key": "/home/Antigravity",
+                "requester": "PurpleCanyon",
+                "target": "TealEagle",
+                "to_project": "/home/Antigravity",
+                "auto_accept": True,
+                "requester_registration_token": requester_token,
+                "target_registration_token": target_result.data["registration_token"],
+            },
+        )
+
+    assert result.data["status"] == "approved"
+    assert result.data["response"]["approved"] is True
