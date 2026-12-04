@@ -1230,19 +1230,38 @@ def _encode_payload_to_toon_sync(
 
 
 def _extract_structured_payload(result: Any) -> tuple[Any, Optional[Callable[[Any], None]]]:
-    if hasattr(result, "structured_content"):
-        try:
-            payload = result.structured_content
+    try:
+        payload = result.structured_content
+    except AttributeError:
+        pass
+    except Exception as exc:
+        logger.warning(
+            "tool_output.structured_payload_read_failed",
+            extra={
+                "result_type": type(result).__name__,
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
+        return result, None
+    else:
 
-            def _setter(value: Any) -> None:
-                result.structured_content = value
-                if hasattr(result, "data"):
-                    with suppress(Exception):
-                        result.data = value
+        def _setter(value: Any) -> None:
+            result.structured_content = value
+            if hasattr(result, "data"):
+                try:
+                    result.data = value
+                except Exception as exc:
+                    logger.debug(
+                        "tool_output.data_mirror_failed",
+                        extra={
+                            "result_type": type(result).__name__,
+                            "error_type": type(exc).__name__,
+                        },
+                        exc_info=True,
+                    )
 
-            return payload, _setter
-        except Exception:
-            return result, None
+        return payload, _setter
     if isinstance(result, dict) and "structured_content" in result:
         payload = result.get("structured_content")
 
@@ -1281,7 +1300,16 @@ async def _apply_tool_output_format(
         try:
             setter(formatted)
             return result
-        except Exception:
+        except Exception as exc:
+            logger.warning(
+                "tool_output.structured_payload_write_failed",
+                extra={
+                    "tool_name": tool_name,
+                    "result_type": type(result).__name__,
+                    "error_type": type(exc).__name__,
+                },
+                exc_info=True,
+            )
             return formatted
     return formatted
 
@@ -1363,12 +1391,24 @@ def _collect_matching_paths(base: Path, pattern: str) -> list[Path]:
 
 def _latest_filesystem_activity(paths: Sequence[Path]) -> Optional[datetime]:
     mtimes: list[datetime] = []
+    failures: list[tuple[Path, OSError]] = []
     for path in paths:
         try:
             stat = path.stat()
-        except OSError:
+        except OSError as exc:
+            failures.append((path, exc))
             continue
         mtimes.append(datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc))
+    if failures:
+        sample_path, sample_error = failures[0]
+        logger.warning(
+            "project_activity.filesystem_stat_incomplete",
+            extra={
+                "failed_path_count": len(failures),
+                "sample_path": str(sample_path),
+                "error_type": type(sample_error).__name__,
+            },
+        )
     if not mtimes:
         return None
     return max(mtimes)
@@ -1379,18 +1419,34 @@ def _latest_git_activity(repo: Optional[Repo], matches: Sequence[Path]) -> Optio
         return None
     repo_root = Path(repo.working_tree_dir or "").resolve()
     commit_times: list[datetime] = []
+    lookup_failures: list[tuple[str, str, str]] = []
     for match in matches:
         try:
             rel_path = match.resolve().relative_to(repo_root)
-        except Exception:
+        except ValueError:
+            continue
+        except (OSError, RuntimeError) as exc:
+            lookup_failures.append((str(match), "path_resolution", type(exc).__name__))
             continue
         try:
             commit = next(repo.iter_commits(paths=str(rel_path), max_count=1))
         except StopIteration:
             continue
-        except Exception:
+        except Exception as exc:
+            lookup_failures.append((str(rel_path), "git_history", type(exc).__name__))
             continue
         commit_times.append(datetime.fromtimestamp(commit.committed_date, tz=timezone.utc))
+    if lookup_failures:
+        sample_path, sample_phase, sample_error = lookup_failures[0]
+        logger.warning(
+            "project_activity.git_lookup_incomplete",
+            extra={
+                "failed_path_count": len(lookup_failures),
+                "sample_path": sample_path,
+                "sample_phase": sample_phase,
+                "error_type": sample_error,
+            },
+        )
     if not commit_times:
         return None
     return max(commit_times)
@@ -1399,12 +1455,31 @@ def _latest_git_activity(repo: Optional[Repo], matches: Sequence[Path]) -> Optio
 def _project_workspace_path(project: Project) -> Optional[Path]:
     try:
         candidate = Path(project.human_key).expanduser()
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "project_activity.workspace_path_invalid",
+            extra={
+                "human_key_type": type(project.human_key).__name__,
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
         return None
-    with suppress(OSError):
-        if candidate.exists():
-            return candidate
-    return None
+    try:
+        candidate.stat()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        logger.warning(
+            "project_activity.workspace_stat_failed",
+            extra={
+                "workspace_path": str(candidate),
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
+        return None
+    return candidate
 
 
 def _open_repo_if_available(workspace: Optional[Path]) -> Optional[Repo]:
@@ -1414,22 +1489,62 @@ def _open_repo_if_available(workspace: Optional[Path]) -> Optional[Repo]:
         repo = Repo(workspace, search_parent_directories=True)
     except (InvalidGitRepositoryError, NoSuchPathError):
         return None
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "project_activity.repo_open_failed",
+            extra={
+                "workspace_path": str(workspace),
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
         return None
+
+    def _close_after_probe_failure() -> None:
+        try:
+            repo.close()
+        except Exception as exc:
+            logger.warning(
+                "project_activity.repo_close_failed",
+                extra={
+                    "workspace_path": str(workspace),
+                    "error_type": type(exc).__name__,
+                },
+                exc_info=True,
+            )
+
     try:
         root = Path(repo.working_tree_dir or "")
-    except Exception:
+    except Exception as exc:
+        logger.warning(
+            "project_activity.repo_root_lookup_failed",
+            extra={
+                "workspace_path": str(workspace),
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
         # Close repo before returning None to avoid file handle leak
-        with suppress(Exception):
-            repo.close()
+        _close_after_probe_failure()
         return None
-    with suppress(Exception):
+    try:
         workspace.resolve().relative_to(root.resolve())
-        return repo
-    # Close repo before returning None to avoid file handle leak
-    with suppress(Exception):
-        repo.close()
-    return None
+    except ValueError:
+        # A workspace outside the resolved repository is an ordinary miss.
+        _close_after_probe_failure()
+        return None
+    except (OSError, RuntimeError) as exc:
+        logger.warning(
+            "project_activity.repo_containment_check_failed",
+            extra={
+                "workspace_path": str(workspace),
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
+        _close_after_probe_failure()
+        return None
+    return repo
 
 
 def _parse_json_safely(text: str) -> dict[str, Any] | None:
@@ -1440,12 +1555,14 @@ def _parse_json_safely(text: str) -> dict[str, Any] | None:
     import json as _json
     import re as _re
 
+    parse_failure_types: list[str] = []
     try:
         parsed = _json.loads(text)
         if isinstance(parsed, dict):
             return parsed
-    except Exception:
-        pass
+        parse_failure_types.append(f"non_object:{type(parsed).__name__}")
+    except (_json.JSONDecodeError, TypeError) as exc:
+        parse_failure_types.append(type(exc).__name__)
     # Code fence block
     m = _re.search(r"```(?:json)?\s*([\s\S]+?)\s*```", text)
     if m:
@@ -1454,8 +1571,9 @@ def _parse_json_safely(text: str) -> dict[str, Any] | None:
             parsed = _json.loads(inner)
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
-            pass
+            parse_failure_types.append(f"non_object:{type(parsed).__name__}")
+        except (_json.JSONDecodeError, TypeError) as exc:
+            parse_failure_types.append(type(exc).__name__)
     # Braces slice heuristic
     start = text.find("{")
     end = text.rfind("}")
@@ -1465,8 +1583,17 @@ def _parse_json_safely(text: str) -> dict[str, Any] | None:
             parsed = _json.loads(snippet)
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
-            pass
+            parse_failure_types.append(f"non_object:{type(parsed).__name__}")
+        except (_json.JSONDecodeError, TypeError) as exc:
+            parse_failure_types.append(type(exc).__name__)
+    logger.warning(
+        "llm.structured_response_parse_failed",
+        extra={
+            "response_chars": len(text),
+            "parse_attempt_count": len(parse_failure_types),
+            "error_types": sorted(set(parse_failure_types)),
+        },
+    )
     return None
 
 
