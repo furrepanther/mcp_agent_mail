@@ -1009,6 +1009,7 @@ def share_export(
             snapshot_path=snapshot_path,
             project_filters=projects,
             scrub_preset=scrub_preset,
+            viewer_export=True,
         )
     except ShareExportError as exc:
         console.print(f"[red]Snapshot preparation failed:[/] {exc}")
@@ -1513,6 +1514,7 @@ def share_update(
                 snapshot_path=snapshot_path,
                 project_filters=project_filters,
                 scrub_preset=scrub_preset,
+                viewer_export=True,
             )
         except ShareExportError as exc:
             console.print(f"[red]Snapshot preparation failed:[/] {exc}")

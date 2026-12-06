@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import sqlite3
 import threading
@@ -115,6 +116,44 @@ def _build_snapshot(tmp_path: Path) -> Path:
     finally:
         conn.close()
     return snapshot
+
+
+def _add_message_attestation(
+    snapshot: Path, *, digest_override: str | None = None
+) -> tuple[str, str]:
+    conn = sqlite3.connect(snapshot)
+    try:
+        conn.execute("ALTER TABLE messages ADD COLUMN body_sha256 TEXT")
+        conn.execute("ALTER TABLE messages ADD COLUMN attestation_version INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE messages ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+        conn.execute("ALTER TABLE messages ADD COLUMN supersedes_message_id TEXT")
+        body = conn.execute("SELECT body_md FROM messages WHERE id = 1").fetchone()[0]
+        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        conn.execute(
+            "UPDATE messages SET body_sha256 = ?, attestation_version = 1, revision = 1 WHERE id = 1",
+            (digest_override or digest,),
+        )
+        conn.executescript(
+            """
+            CREATE TRIGGER messages_attested_immutable
+            BEFORE UPDATE ON messages
+            FOR EACH ROW
+            WHEN OLD.attestation_version >= 1 AND (
+                NEW.subject IS NOT OLD.subject OR
+                NEW.body_md IS NOT OLD.body_md OR
+                NEW.ack_required IS NOT OLD.ack_required OR
+                NEW.attachments IS NOT OLD.attachments OR
+                NEW.body_sha256 IS NOT OLD.body_sha256
+            )
+            BEGIN
+                SELECT RAISE(ABORT, 'attested message content and provenance are immutable');
+            END;
+            """
+        )
+        conn.commit()
+        return body, digest
+    finally:
+        conn.close()
 
 
 def _build_multi_project_snapshot(tmp_path: Path) -> Path:
@@ -1413,3 +1452,58 @@ def test_build_materialized_views(tmp_path: Path) -> None:
         assert len(attach_indexes) >= 3, f"Expected at least 3 attachment indexes, got {len(attach_indexes)}"
     finally:
         conn.close()
+
+@pytest.mark.parametrize("preset", ["standard", "strict"])
+def test_attested_source_exports_read_only_viewer(tmp_path, preset):
+    source = _build_snapshot(tmp_path)
+    body, digest = _add_message_attestation(source)
+    with sqlite3.connect(source) as conn:
+        conn.execute("ALTER TABLE agents ADD COLUMN registration_token TEXT")
+        conn.execute("UPDATE agents SET registration_token='synthetic-export-token'")
+        conn.execute("CREATE TABLE agent_mail_operational_events (private_detail TEXT)")
+        conn.execute("INSERT INTO agent_mail_operational_events VALUES ('private synthetic diagnostic')")
+    before = source.read_bytes()
+    target = tmp_path / "view.sqlite3"
+    export = share.create_snapshot_context(
+        source_database=source, snapshot_path=target, project_filters=[], scrub_preset=preset, viewer_export=True
+    )
+    assert export.fts_enabled
+    assert source.read_bytes() == before
+    with sqlite3.connect(source) as conn:
+        assert conn.execute("SELECT body_md, body_sha256 FROM messages").fetchone() == (body, digest)
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            conn.execute("UPDATE messages SET body_md='modified'")
+    with sqlite3.connect(target) as conn:
+        redacted, ack = conn.execute("SELECT body_md, ack_required FROM messages").fetchone()
+        assert redacted != body and ack == 0
+        assert conn.execute("SELECT body FROM fts_messages WHERE rowid=1").fetchone() == (redacted,)
+        assert "body_sha256" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
+        assert "registration_token" not in {r[1] for r in conn.execute("PRAGMA table_info(agents)")}
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='agent_mail_operational_events'").fetchone()
+    assert b"synthetic-export-token" not in target.read_bytes()
+
+
+def test_export_refuses_bad_attestation_and_preserves_existing_files(tmp_path):
+    source = _build_snapshot(tmp_path)
+    _add_message_attestation(source, digest_override="0" * 64)
+    target = tmp_path / "viewer.sqlite3"
+    before = set(tmp_path.iterdir())
+    with pytest.raises(ShareExportError, match="attestation for message 1"):
+        share.create_snapshot_context(source_database=source, snapshot_path=target, project_filters=[], scrub_preset="strict", viewer_export=True)
+    assert set(tmp_path.iterdir()) == before
+    target.write_bytes(b"existing export")
+    with pytest.raises(ShareExportError, match="already exists"):
+        share.create_snapshot_context(source_database=source, snapshot_path=target, project_filters=[], scrub_preset="strict", viewer_export=True)
+    assert target.read_bytes() == b"existing export"
+
+def test_recovery_archive_keeps_message_attestation_and_source_schema(tmp_path):
+    source = _build_snapshot(tmp_path)
+    body, digest = _add_message_attestation(source)
+    archive = tmp_path / "recovery.sqlite3"
+    share.create_snapshot_context(source_database=source, snapshot_path=archive, project_filters=[], scrub_preset="archive")
+    with sqlite3.connect(archive) as conn:
+        assert conn.execute(
+            "SELECT body_md, body_sha256, attestation_version, ack_required FROM messages"
+        ).fetchone() == (body, digest, 1, 1)
+        with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+            conn.execute("UPDATE messages SET body_md='modified'")

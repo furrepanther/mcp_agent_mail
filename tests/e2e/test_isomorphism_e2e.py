@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -803,6 +804,7 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
             snapshot_path=snapshot_path,
             project_filters=[],
             scrub_preset="standard",
+            viewer_export=True,
         )
         summary = share.summarize_snapshot(
             snapshot_path,
@@ -977,6 +979,16 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
             "preview_status": preview_status_for_golden,
         },
     }
+    for message in result["messaging"].values():
+        assert message["attestation"]["status"] == "attested"
+        assert message["attestation"]["body_sha256"] == hashlib.sha256(message["body_md"].encode()).hexdigest()
+    assert {entry["to"]: entry["status"] for entry in contacts} == {
+        "PurpleBear": "approved", "JadePond": "blocked", "GreenCastle": "approved",
+        "RedStone": "approved", "StormyCanyon": "approved",
+    }
+    assert cross_send["verified_sender"] and [d["project"] for d in cross_send["deliveries"]] == [beta_project["human_key"]]
+    assert "JadePond" in denied_error["message"]
+    assert snapshot_ctx.fts_enabled and verify["sri_checked"]
     _stabilize_message_timestamps(result, base_time)
     _stabilize_message_timestamps(phases, base_time)
 

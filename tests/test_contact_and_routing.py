@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.config import get_settings
@@ -30,17 +31,19 @@ async def test_contact_auto_allow_same_thread(isolated_env):
             {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"},
         )
 
-        # Seed thread with ack-required message (bypasses enforcement)
-        first = await client.call_tool(
-            "send_message",
-            {
-                "project_key": "Backend",
-                "sender_name": "GreenCastle",
-                "to": ["BlueLake"],
-                "subject": "ThreadSeed",
-                "body_md": "seed",
-                "ack_required": True,
-            },
+        seed = {
+            "project_key": "Backend", "sender_name": "GreenCastle", "to": ["BlueLake"],
+            "subject": "ThreadSeed", "body_md": "seed", "ack_required": True,
+        }
+        with pytest.raises(ToolError, match="Contact approval required"):
+            await client.call_tool("send_message", seed)
+        # BlueLake permits the first message, then restricts new conversations.
+        await client.call_tool(
+            "set_contact_policy", {"project_key": "Backend", "agent_name": "BlueLake", "policy": "open"}
+        )
+        first = await client.call_tool("send_message", seed)
+        await client.call_tool(
+            "set_contact_policy", {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"}
         )
         deliveries = first.data.get("deliveries") or []
         thread_id = deliveries[0]["payload"].get("thread_id") or deliveries[0]["payload"].get("id")
