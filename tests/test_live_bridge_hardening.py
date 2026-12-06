@@ -882,3 +882,32 @@ async def test_concurrent_operational_failures_keep_every_occurrence(isolated_en
         assert event.occurrences == len(reports)
         assert event.status == "active"
         assert event.resolved_ts is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("overrides", "code"), [
+    ({"project_key": " "}, "BRIDGE_LOCAL_PROJECT_REQUIRED"),
+    ({"to": []}, "BRIDGE_RECIPIENT_REQUIRED"),
+    ({"source_agent": ""}, "BRIDGE_SOURCE_IDENTITY_REQUIRED"),
+])
+async def test_intake_validation_failure_is_visible(isolated_env, monkeypatch, overrides, code):
+    from sqlalchemy import select
+
+    configure(monkeypatch)
+    async with Client(build_mcp_server()) as client:
+        await setup(client)
+        for _ in range(2):
+            with pytest.raises(ToolError):
+                await client.call_tool("bridge_receive_message", receive_args(**overrides))
+        alerts = await client.call_tool("list_agent_mail_operational_events", {
+            "project_key": "/home/Antigravity", "event_kind": "bridge_receive", "status": "active",
+        })
+        identities = await client.call_tool("list_identities", {
+            "project_key": "/home/Antigravity", "include_remote": True,
+        })
+        async with app_module.get_session() as session:
+            assert (await session.execute(select(app_module.Message.id))).first() is None
+    rows = tool_rows(alerts)
+    assert [(row["code"], row["occurrences"]) for row in rows] == [(code, 2)]
+    assert rows[0]["actor_agent"] == ""
+    assert identities.data["remote"] == []

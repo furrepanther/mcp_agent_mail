@@ -9035,39 +9035,14 @@ def build_mcp_server() -> FastMCP:
         format: Optional[str] = None,
     ) -> dict[str, Any]:
         """Receive a message from a trusted peer while preserving remote provenance."""
-        project = await _get_project_by_identifier(project_key)
-        if isinstance(to, str):
-            to = [to]
-        if not to or any(not isinstance(item, str) or not item.strip() for item in to):
-            raise ToolExecutionError("INVALID_ARGUMENT", "to must contain at least one local agent name.", recoverable=True)
-        source_host = source_host.strip()
-        source_agent = source_agent.strip()
-        source_project_key = str(source_project_key or "").strip()
-        if not source_host or not source_agent:
-            raise ToolExecutionError(
-                "INVALID_ARGUMENT",
-                "source_host and source_agent are required.",
-                recoverable=True,
-            )
-        (
-            normalized_attestation_version,
-            normalized_digest,
-            normalized_revision,
-            normalized_supersedes,
-        ) = _validate_inbound_bridge_attestation(
-            body_md=body_md,
-            body_sha256=body_sha256,
-            attestation_version=attestation_version,
-            message_revision=message_revision,
-            supersedes_message_id=supersedes_message_id,
-        )
-        await ensure_schema()
-        async def audit_rejection(code: str, error_type: str) -> None:
+        project: Project | None = None
+
+        async def audit_rejection(code: str, error_type: str, *, actor: str | None = None) -> None:
             try:
                 await _record_operational_event(
                     event_kind="bridge_receive",
-                    project_key=project.human_key,
-                    actor_agent=source_agent,
+                    project_key=project.human_key if project is not None else configured_contract().local_project,
+                    actor_agent=source_agent if actor is None else actor,
                     target_agent=os.getenv("AGENT_MAIL_AGENT", ""),
                     correlation_id=bridge_dedupe_id or external_message_id or "",
                     code=code,
@@ -9075,6 +9050,41 @@ def build_mcp_server() -> FastMCP:
                 )
             except Exception:
                 logger.exception("bridge.receive_failure_audit_failed", extra={"code": code})
+
+        rejection_code = None if project_key.strip() else "BRIDGE_LOCAL_PROJECT_REQUIRED"
+        try:
+            project = await _get_project_by_identifier(project_key)
+            if isinstance(to, str):
+                to = [to]
+            if not to or any(not isinstance(item, str) or not item.strip() for item in to):
+                rejection_code = "BRIDGE_RECIPIENT_REQUIRED"
+                raise ToolExecutionError("INVALID_ARGUMENT", "to must contain at least one local agent name.", recoverable=True)
+            source_host = source_host.strip()
+            source_agent = source_agent.strip()
+            source_project_key = str(source_project_key or "").strip()
+            if not source_host or not source_agent:
+                rejection_code = "BRIDGE_SOURCE_IDENTITY_REQUIRED"
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "source_host and source_agent are required.",
+                    recoverable=True,
+                )
+            (
+                normalized_attestation_version,
+                normalized_digest,
+                normalized_revision,
+                normalized_supersedes,
+            ) = _validate_inbound_bridge_attestation(
+                body_md=body_md,
+                body_sha256=body_sha256,
+                attestation_version=attestation_version,
+                message_revision=message_revision,
+                supersedes_message_id=supersedes_message_id,
+            )
+        except ToolExecutionError as exc:
+            # Early validation cannot attribute failure to a verified sender.
+            await audit_rejection(rejection_code or exc.error_type, type(exc).__name__, actor="")
+            raise
 
         try:
             contract = configured_contract()
