@@ -53,9 +53,18 @@ async def test_mark_read_then_ack_updates_state(isolated_env):
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "GreenCastle"},
         )
-        await client.call_tool(
+        recipient = await client.call_tool(
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "RedStone"},
+        )
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "Backend",
+                "agent_name": "RedStone",
+                "registration_token": recipient.data["registration_token"],
+                "policy": "open",
+            },
         )
         m1 = await client.call_tool(
             "send_message",
@@ -95,9 +104,18 @@ async def test_acknowledge_idempotent_multiple_calls(isolated_env):
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "GreenCastle"},
         )
-        await client.call_tool(
+        recipient = await client.call_tool(
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "RedStone"},
+        )
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "Backend",
+                "agent_name": "RedStone",
+                "registration_token": recipient.data["registration_token"],
+                "policy": "open",
+            },
         )
         m1 = await client.call_tool(
             "send_message",

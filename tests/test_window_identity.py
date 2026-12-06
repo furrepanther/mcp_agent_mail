@@ -416,6 +416,7 @@ async def test_window_persistence_across_sessions(isolated_env, monkeypatch):
             {
                 "project_key": "/test/window",
                 "program": "session-2",
+                "registration_token": r1.data["registration_token"],
                 "model": "test",
             },
         )

@@ -15,7 +15,6 @@ from __future__ import annotations
 import base64
 import contextlib
 import io
-from pathlib import Path
 
 import pytest
 from fastmcp import Client
@@ -24,6 +23,8 @@ from PIL import Image
 from mcp_agent_mail import config as _config
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.config import get_settings
+from mcp_agent_mail.storage import ensure_archive
+from mcp_agent_mail.utils import slugify
 
 # =============================================================================
 # Malformed Image Tests
@@ -35,8 +36,8 @@ async def test_corrupt_image_file_gracefully_fails(isolated_env):
     """Test that corrupt image files are rejected with clear error."""
     from fastmcp.exceptions import ToolError
 
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    corrupt_path = storage_root.parent / "corrupt.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    corrupt_path = project_root / "corrupt.png"
     corrupt_path.write_bytes(b"this is not a valid image file at all")
 
     server = build_mcp_server()
@@ -55,7 +56,7 @@ async def test_corrupt_image_file_gracefully_fails(isolated_env):
                     "sender_name": "BlueLake",
                     "to": ["BlueLake"],
                     "subject": "Corrupt Image",
-                    "body_md": f"![img]({corrupt_path})",
+                    "body_md": f"![img]({corrupt_path.name})",
                 },
             )
         # Error should mention image identification
@@ -68,8 +69,8 @@ async def test_zero_byte_image_file(isolated_env):
     """Test that zero-byte image files are rejected with error."""
     from fastmcp.exceptions import ToolError
 
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    empty_path = storage_root.parent / "empty.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    empty_path = project_root / "empty.png"
     empty_path.write_bytes(b"")
 
     server = build_mcp_server()
@@ -88,7 +89,7 @@ async def test_zero_byte_image_file(isolated_env):
                     "sender_name": "BlueLake",
                     "to": ["BlueLake"],
                     "subject": "Empty Image",
-                    "body_md": f"![img]({empty_path})",
+                    "body_md": f"![img]({empty_path.name})",
                 },
             )
         assert "cannot identify image" in str(exc_info.value).lower()
@@ -100,8 +101,8 @@ async def test_truncated_png_header_only(isolated_env):
     """Test image file with only a PNG header but no data is rejected."""
     from fastmcp.exceptions import ToolError
 
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    truncated_path = storage_root.parent / "truncated.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    truncated_path = project_root / "truncated.png"
     # PNG magic header only
     truncated_path.write_bytes(b"\x89PNG\r\n\x1a\n")
 
@@ -121,7 +122,7 @@ async def test_truncated_png_header_only(isolated_env):
                     "sender_name": "BlueLake",
                     "to": ["BlueLake"],
                     "subject": "Truncated PNG",
-                    "body_md": f"![img]({truncated_path})",
+                    "body_md": f"![img]({truncated_path.name})",
                 },
             )
         assert "cannot identify image" in str(exc_info.value).lower()
@@ -136,8 +137,8 @@ async def test_truncated_png_header_only(isolated_env):
 @pytest.mark.asyncio
 async def test_palette_mode_image(isolated_env):
     """Test conversion of palette (P) mode image."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    palette_path = storage_root.parent / "palette.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    palette_path = project_root / "palette.png"
 
     # Create palette mode image
     img = Image.new("P", (4, 4))
@@ -158,18 +159,18 @@ async def test_palette_mode_image(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "Palette Image",
-                "body_md": f"![img]({palette_path})",
+                "body_md": f"![img]({palette_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
     palette_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
 async def test_la_mode_image(isolated_env):
     """Test conversion of LA (luminance + alpha) mode image."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    la_path = storage_root.parent / "la_image.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    la_path = project_root / "la_image.png"
 
     # Create LA mode image
     img = Image.new("LA", (4, 4), color=(128, 200))
@@ -189,10 +190,10 @@ async def test_la_mode_image(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "LA Image",
-                "body_md": f"![img]({la_path})",
+                "body_md": f"![img]({la_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
         # Check that attachment was processed (should be RGBA after conversion)
         attachments = (res.data.get("deliveries") or [{}])[0].get("payload", {}).get("attachments", [])
         assert len(attachments) > 0
@@ -202,8 +203,8 @@ async def test_la_mode_image(isolated_env):
 @pytest.mark.asyncio
 async def test_rgba_mode_image_preserves_alpha(isolated_env):
     """Test conversion of RGBA mode image preserves transparency."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    rgba_path = storage_root.parent / "rgba_image.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    rgba_path = project_root / "rgba_image.png"
 
     # Create RGBA mode image with transparency
     img = Image.new("RGBA", (4, 4), color=(255, 0, 0, 128))  # Semi-transparent red
@@ -223,18 +224,18 @@ async def test_rgba_mode_image_preserves_alpha(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "RGBA Image",
-                "body_md": f"![img]({rgba_path})",
+                "body_md": f"![img]({rgba_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
     rgba_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
 async def test_grayscale_mode_image(isolated_env):
     """Test conversion of grayscale (L) mode image."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    gray_path = storage_root.parent / "gray_image.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    gray_path = project_root / "gray_image.png"
 
     # Create L (grayscale) mode image
     img = Image.new("L", (4, 4), color=128)
@@ -254,18 +255,18 @@ async def test_grayscale_mode_image(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "Grayscale Image",
-                "body_md": f"![img]({gray_path})",
+                "body_md": f"![img]({gray_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
     gray_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
 async def test_1bit_mode_image(isolated_env):
     """Test conversion of 1-bit (black and white) mode image."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    bw_path = storage_root.parent / "bw_image.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    bw_path = project_root / "bw_image.png"
 
     # Create 1-bit mode image
     img = Image.new("1", (4, 4), color=1)
@@ -285,10 +286,10 @@ async def test_1bit_mode_image(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "1-bit Image",
-                "body_md": f"![img]({bw_path})",
+                "body_md": f"![img]({bw_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
     bw_path.unlink(missing_ok=True)
 
 
@@ -428,8 +429,8 @@ async def test_data_uri_unusual_media_type(isolated_env, monkeypatch):
 @pytest.mark.asyncio
 async def test_image_without_extension(isolated_env):
     """Test handling of image file without extension."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    no_ext_path = storage_root.parent / "image_no_extension"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    no_ext_path = project_root / "image_no_extension"
 
     # Create a valid PNG without file extension
     img = Image.new("RGB", (4, 4), color=(0, 255, 0))
@@ -451,18 +452,18 @@ async def test_image_without_extension(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "No Extension",
-                "body_md": f"![img]({no_ext_path})",
+                "body_md": f"![img]({no_ext_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
     no_ext_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
 async def test_image_wrong_extension(isolated_env):
     """Test handling of image with wrong extension (PNG saved as .jpg)."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    wrong_ext_path = storage_root.parent / "actually_png.jpg"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    wrong_ext_path = project_root / "actually_png.jpg"
 
     # Create a PNG but save with .jpg extension
     img = Image.new("RGB", (4, 4), color=(0, 0, 255))
@@ -484,19 +485,19 @@ async def test_image_wrong_extension(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "Wrong Extension",
-                "body_md": f"![img]({wrong_ext_path})",
+                "body_md": f"![img]({wrong_ext_path.name})",
             },
         )
         # Pillow should detect the actual format
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
     wrong_ext_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
 async def test_image_uppercase_extension(isolated_env):
     """Test handling of image with uppercase extension."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    upper_path = storage_root.parent / "IMAGE.PNG"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    upper_path = project_root / "IMAGE.PNG"
 
     img = Image.new("RGB", (4, 4), color=(255, 255, 0))
     img.save(upper_path, "PNG")
@@ -515,10 +516,10 @@ async def test_image_uppercase_extension(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "Uppercase Extension",
-                "body_md": f"![img]({upper_path})",
+                "body_md": f"![img]({upper_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
     upper_path.unlink(missing_ok=True)
 
 
@@ -530,11 +531,11 @@ async def test_image_uppercase_extension(isolated_env):
 @pytest.mark.asyncio
 async def test_multiple_images_in_body(isolated_env):
     """Test handling of multiple images in a single message body."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
     img_paths = []
 
     for i in range(3):
-        path = storage_root.parent / f"multi_img_{i}.png"
+        path = project_root / f"multi_img_{i}.png"
         img = Image.new("RGB", (4, 4), color=(i * 80, i * 80, i * 80))
         img.save(path, "PNG")
         img_paths.append(path)
@@ -546,7 +547,7 @@ async def test_multiple_images_in_body(isolated_env):
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "BlueLake"},
         )
-        body = "\n".join([f"![img{i}]({p})" for i, p in enumerate(img_paths)])
+        body = "\n".join([f"![img{i}]({p.name})" for i, p in enumerate(img_paths)])
         res = await client.call_tool(
             "send_message",
             {
@@ -557,7 +558,7 @@ async def test_multiple_images_in_body(isolated_env):
                 "body_md": body,
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
         attachments = (res.data.get("deliveries") or [{}])[0].get("payload", {}).get("attachments", [])
         assert len(attachments) == 3
 
@@ -570,16 +571,16 @@ async def test_mixed_valid_and_invalid_images(isolated_env):
     """Test handling of mix of valid and invalid images - server rejects on first invalid."""
     from fastmcp.exceptions import ToolError
 
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
 
-    valid_path = storage_root.parent / "valid_img.png"
+    valid_path = project_root / "valid_img.png"
     img = Image.new("RGB", (4, 4), color=(100, 100, 100))
     img.save(valid_path, "PNG")
 
-    invalid_path = storage_root.parent / "invalid_img.png"
+    invalid_path = project_root / "invalid_img.png"
     invalid_path.write_bytes(b"not an image")
 
-    missing_path = storage_root.parent / "totally_missing.png"
+    missing_path = project_root / "totally_missing.png"
 
     server = build_mcp_server()
     async with Client(server) as client:
@@ -588,7 +589,7 @@ async def test_mixed_valid_and_invalid_images(isolated_env):
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "BlueLake"},
         )
-        body = f"![valid]({valid_path})\n![invalid]({invalid_path})\n![missing]({missing_path})"
+        body = f"![valid]({valid_path.name})\n![invalid]({invalid_path.name})\n![missing]({missing_path.name})"
         # Server rejects when it encounters an invalid image
         with pytest.raises(ToolError) as exc_info:
             await client.call_tool(
@@ -616,8 +617,8 @@ async def test_mixed_valid_and_invalid_images(isolated_env):
 @pytest.mark.asyncio
 async def test_attachment_path_with_spaces(isolated_env):
     """Test attachment path containing spaces."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    spaced_path = storage_root.parent / "path with spaces" / "image file.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    spaced_path = project_root / "path with spaces" / "image file.png"
     spaced_path.parent.mkdir(parents=True, exist_ok=True)
 
     img = Image.new("RGB", (4, 4), color=(200, 100, 50))
@@ -638,10 +639,10 @@ async def test_attachment_path_with_spaces(isolated_env):
                 "to": ["BlueLake"],
                 "subject": "Spaced Path",
                 "body_md": "check attachment",
-                "attachment_paths": [str(spaced_path)],
+                "attachment_paths": [spaced_path.relative_to(project_root).as_posix()],
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
 
     spaced_path.unlink(missing_ok=True)
     spaced_path.parent.rmdir()
@@ -650,8 +651,8 @@ async def test_attachment_path_with_spaces(isolated_env):
 @pytest.mark.asyncio
 async def test_attachment_path_unicode(isolated_env):
     """Test attachment path containing unicode characters."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    unicode_path = storage_root.parent / "image_\u4e2d\u6587_\u65e5\u672c\u8a9e.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    unicode_path = project_root / "image_\u4e2d\u6587_\u65e5\u672c\u8a9e.png"
 
     img = Image.new("RGB", (4, 4), color=(50, 150, 200))
     img.save(unicode_path, "PNG")
@@ -671,10 +672,10 @@ async def test_attachment_path_unicode(isolated_env):
                 "to": ["BlueLake"],
                 "subject": "Unicode Path",
                 "body_md": "check attachment",
-                "attachment_paths": [str(unicode_path)],
+                "attachment_paths": [unicode_path.relative_to(project_root).as_posix()],
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
 
     unicode_path.unlink(missing_ok=True)
 
@@ -682,9 +683,9 @@ async def test_attachment_path_unicode(isolated_env):
 @pytest.mark.asyncio
 async def test_attachment_symlink(isolated_env, tmp_path):
     """Test attachment via symlink."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    real_path = storage_root.parent / "real_image.png"
-    link_path = storage_root.parent / "symlink_image.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    real_path = project_root / "real_image.png"
+    link_path = project_root / "symlink_image.png"
 
     img = Image.new("RGB", (4, 4), color=(10, 20, 30))
     img.save(real_path, "PNG")
@@ -709,10 +710,10 @@ async def test_attachment_symlink(isolated_env, tmp_path):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "Symlink Attachment",
-                "body_md": f"![img]({link_path})",
+                "body_md": f"![img]({link_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
 
     link_path.unlink(missing_ok=True)
     real_path.unlink(missing_ok=True)
@@ -726,8 +727,8 @@ async def test_attachment_symlink(isolated_env, tmp_path):
 @pytest.mark.asyncio
 async def test_gif_image_conversion(isolated_env):
     """Test conversion of GIF image to WebP."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    gif_path = storage_root.parent / "image.gif"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    gif_path = project_root / "image.gif"
 
     img = Image.new("RGB", (4, 4), color=(255, 0, 255))
     img.save(gif_path, "GIF")
@@ -746,10 +747,10 @@ async def test_gif_image_conversion(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "GIF Image",
-                "body_md": f"![img]({gif_path})",
+                "body_md": f"![img]({gif_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
         attachments = (res.data.get("deliveries") or [{}])[0].get("payload", {}).get("attachments", [])
         # Should be converted to webp
         if attachments:
@@ -761,8 +762,8 @@ async def test_gif_image_conversion(isolated_env):
 @pytest.mark.asyncio
 async def test_bmp_image_conversion(isolated_env):
     """Test conversion of BMP image to WebP."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    bmp_path = storage_root.parent / "image.bmp"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    bmp_path = project_root / "image.bmp"
 
     img = Image.new("RGB", (4, 4), color=(0, 128, 255))
     img.save(bmp_path, "BMP")
@@ -781,10 +782,10 @@ async def test_bmp_image_conversion(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "BMP Image",
-                "body_md": f"![img]({bmp_path})",
+                "body_md": f"![img]({bmp_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
 
     bmp_path.unlink(missing_ok=True)
 
@@ -792,8 +793,8 @@ async def test_bmp_image_conversion(isolated_env):
 @pytest.mark.asyncio
 async def test_jpeg_image_conversion(isolated_env):
     """Test conversion of JPEG image to WebP."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    jpeg_path = storage_root.parent / "image.jpeg"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    jpeg_path = project_root / "image.jpeg"
 
     img = Image.new("RGB", (4, 4), color=(255, 200, 100))
     img.save(jpeg_path, "JPEG")
@@ -812,10 +813,10 @@ async def test_jpeg_image_conversion(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "JPEG Image",
-                "body_md": f"![img]({jpeg_path})",
+                "body_md": f"![img]({jpeg_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
 
     jpeg_path.unlink(missing_ok=True)
 
@@ -828,8 +829,8 @@ async def test_jpeg_image_conversion(isolated_env):
 @pytest.mark.asyncio
 async def test_single_pixel_image(isolated_env):
     """Test handling of 1x1 pixel image."""
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    tiny_path = storage_root.parent / "tiny.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    tiny_path = project_root / "tiny.png"
 
     img = Image.new("RGB", (1, 1), color=(128, 128, 128))
     img.save(tiny_path, "PNG")
@@ -848,10 +849,10 @@ async def test_single_pixel_image(isolated_env):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "Tiny Image",
-                "body_md": f"![img]({tiny_path})",
+                "body_md": f"![img]({tiny_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
         attachments = (res.data.get("deliveries") or [{}])[0].get("payload", {}).get("attachments", [])
         if attachments:
             assert attachments[0].get("width") == 1
@@ -868,8 +869,8 @@ async def test_moderately_large_image(isolated_env, monkeypatch):
     with contextlib.suppress(Exception):
         _config.clear_settings_cache()
 
-    storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    large_path = storage_root.parent / "large_image.png"
+    project_root = (await ensure_archive(get_settings(), slugify("/backend"))).root
+    large_path = project_root / "large_image.png"
 
     # Create a larger image (100x100 should exceed 100 bytes threshold)
     img = Image.new("RGB", (100, 100), color=(64, 128, 192))
@@ -889,10 +890,10 @@ async def test_moderately_large_image(isolated_env, monkeypatch):
                 "sender_name": "BlueLake",
                 "to": ["BlueLake"],
                 "subject": "Large Image",
-                "body_md": f"![img]({large_path})",
+                "body_md": f"![img]({large_path.name})",
             },
         )
-        assert res.data.get("deliveries")
+        assert res.data["deliveries"][0]["payload"]["attachments"]
         attachments = (res.data.get("deliveries") or [{}])[0].get("payload", {}).get("attachments", [])
         # Should be stored as file, not inline
         if attachments:

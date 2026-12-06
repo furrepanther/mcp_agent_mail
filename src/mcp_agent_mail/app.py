@@ -12430,7 +12430,7 @@ def build_mcp_server() -> FastMCP:
                 from fastmcp.tools.tool import FunctionTool
 
                 send_tool = cast(FunctionTool, cast(Any, send_message))
-                await send_tool.run(
+                send_result = await send_tool.run(
                     {
                         "ctx": ctx,
                         "project_key": project_key,
@@ -12442,9 +12442,24 @@ def build_mcp_server() -> FastMCP:
                         "format": "json",
                     }
                 )
-                notified = True
-            except Exception:
-                notified = False
+                receipt = send_result.structured_content or {}
+                deliveries = receipt.get("deliveries") or []
+                payload = deliveries[0]["payload"] if len(deliveries) == 1 else {}
+                notified = isinstance(payload.get("id"), int) and holder.name.casefold() in {
+                    recipient.casefold() for recipient in payload.get("to", [])
+                }
+                if not notified:
+                    raise ValueError("Missing reservation notice delivery receipt")
+            except Exception as exc:
+                summary["notification_alert"] = await _record_operational_event(
+                    event_kind="reservation_release_notice",
+                    project_key=project.human_key,
+                    actor_agent=actor.name,
+                    target_agent=holder.name,
+                    correlation_id=str(file_reservation_id),
+                    code="RESERVATION_RELEASE_NOTICE_FAILED",
+                    error_type=type(exc).__name__,
+                )
 
         summary["notified"] = notified
         return {"released": 1, "released_at": _iso(now), "reservation": summary}
@@ -12740,7 +12755,22 @@ def build_mcp_server() -> FastMCP:
                 released = False
             return {"released": released, "released_at": _iso(now)}
 
-    @mcp.resource("resource://config/environment{?format}", mime_type="application/json")
+    def formatted_resource(uri: str):
+        """Expose the default URI as well as the optional format query."""
+        def register(handler):
+            # FastMCP resolves a URI with no query via its static resource table.
+            default_reader = functools.partial(handler, None)
+            mcp.resource(
+                uri,
+                name=f"{handler.__name__}_default",
+                description=inspect.getdoc(handler),
+                mime_type="application/json",
+            )(default_reader)
+            return mcp.resource(f"{uri}{{?format}}", mime_type="application/json")(handler)
+
+        return register
+
+    @formatted_resource("resource://config/environment")
     def environment_resource(format: Optional[str] = None) -> dict[str, Any]:
         """
         Inspect the server's current environment and HTTP settings.
@@ -13291,7 +13321,7 @@ def build_mcp_server() -> FastMCP:
                 resource_name="resource://identity/{project}",
                 format_value=format_value,
             )
-    @mcp.resource("resource://tooling/directory{?format}", mime_type="application/json")
+    @formatted_resource("resource://tooling/directory")
     def tooling_directory_resource(format: Optional[str] = None) -> dict[str, Any]:
         """
         Provide a clustered view of exposed MCP tools to combat option overload.
@@ -13629,7 +13659,7 @@ def build_mcp_server() -> FastMCP:
             format_value=format,
         )
 
-    @mcp.resource("resource://tooling/schemas{?format}", mime_type="application/json")
+    @formatted_resource("resource://tooling/schemas")
     def tooling_schemas_resource(format: Optional[str] = None) -> dict[str, Any]:
         """Expose JSON-like parameter schemas for tools/macros to prevent drift.
 
@@ -13676,7 +13706,7 @@ def build_mcp_server() -> FastMCP:
             format_value=format,
         )
 
-    @mcp.resource("resource://tooling/metrics{?format}", mime_type="application/json")
+    @formatted_resource("resource://tooling/metrics")
     def tooling_metrics_resource(format: Optional[str] = None) -> dict[str, Any]:
         """Expose aggregated tool call/error counts for analysis."""
         payload = {
@@ -13690,7 +13720,7 @@ def build_mcp_server() -> FastMCP:
             format_value=format,
         )
 
-    @mcp.resource("resource://tooling/locks{?format}", mime_type="application/json")
+    @formatted_resource("resource://tooling/locks")
     def tooling_locks_resource(format: Optional[str] = None) -> dict[str, Any]:
         """Return lock metadata from the shared archive storage."""
 
@@ -13791,7 +13821,7 @@ def build_mcp_server() -> FastMCP:
             format_value=format_value,
         )
 
-    @mcp.resource("resource://projects{?format}", mime_type="application/json")
+    @formatted_resource("resource://projects")
     async def projects_resource(format: Optional[str] = None) -> list[dict[str, Any]]:
         """
         List all projects known to the server in creation order.

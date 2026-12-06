@@ -53,10 +53,7 @@ async def test_data_uri_embed_without_conversion(isolated_env, monkeypatch):
 @pytest.mark.asyncio
 async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, monkeypatch):
     # Originals disabled then enabled
-    storage = Path(get_settings().storage.root).expanduser().resolve()
-    image_path = storage.parent / "nope.png"
-    if image_path.exists():
-        image_path.unlink()
+    image_name = "missing-original.png"
 
     # First: originals disabled
     monkeypatch.setenv("KEEP_ORIGINAL_IMAGES", "false")
@@ -66,7 +63,7 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/backend"})
-        await client.call_tool(
+        registration = await client.call_tool(
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "GreenCastle"},
         )
@@ -77,7 +74,7 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
                 "sender_name": "GreenCastle",
                 "to": ["GreenCastle"],
                 "subject": "MissingPath",
-                "body_md": f"![x]({image_path})",
+                "body_md": f"![x]({image_name})",
             },
         )
         assert res.data.get("deliveries")
@@ -90,7 +87,8 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
     async with Client(server2) as client2:
         await client2.call_tool(
             "register_agent",
-            {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "GreenCastle"},
+            {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "GreenCastle",
+             "registration_token": registration.data["registration_token"]},
         )
         res2 = await client2.call_tool(
             "send_message",
@@ -99,7 +97,7 @@ async def test_missing_file_path_in_markdown_and_originals_toggle(isolated_env, 
                 "sender_name": "GreenCastle",
                 "to": ["GreenCastle"],
                 "subject": "MissingPath2",
-                "body_md": f"![x]({image_path})",
+                "body_md": f"![x]({image_name})",
             },
         )
         assert res2.data.get("deliveries")

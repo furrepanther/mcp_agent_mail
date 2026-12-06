@@ -26,6 +26,7 @@ from urllib.parse import quote
 
 import pytest
 from fastmcp import Client
+from mcp.shared.exceptions import McpError
 
 from mcp_agent_mail.app import build_mcp_server
 
@@ -172,6 +173,15 @@ async def test_agents_resource_shows_unread_count(isolated_env):
             {"project_key": "AgentsUnread", "program": "test", "model": "test"},
         )
         receiver_name = receiver_result.data["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "AgentsUnread",
+                "agent_name": receiver_name,
+                "registration_token": receiver_result.data["registration_token"],
+                "policy": "open",
+            },
+        )
 
         # Send messages to receiver
         for i in range(3):
@@ -336,6 +346,15 @@ async def test_outbox_resource_returns_sent_messages(isolated_env):
             {"project_key": "OutboxRes", "program": "test", "model": "test"},
         )
         receiver_name = receiver_result.data["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "OutboxRes",
+                "agent_name": receiver_name,
+                "registration_token": receiver_result.data["registration_token"],
+                "policy": "open",
+            },
+        )
 
         # Send message
         await client.call_tool(
@@ -381,6 +400,15 @@ async def test_outbox_resource_with_limit(isolated_env):
             {"project_key": "OutboxLimit", "program": "test", "model": "test"},
         )
         receiver_name = receiver_result.data["name"]
+        await client.call_tool(
+            "set_contact_policy",
+            {
+                "project_key": "OutboxLimit",
+                "agent_name": receiver_name,
+                "registration_token": receiver_result.data["registration_token"],
+                "policy": "open",
+            },
+        )
 
         # Send multiple messages
         for i in range(5):
@@ -783,8 +811,8 @@ async def test_inbox_resource_requires_project(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_outbox_resource_requires_project(isolated_env):
-    """Outbox resource requires project parameter."""
+async def test_outbox_infers_unique_project_and_rejects_ambiguous_agent(isolated_env):
+    """An omitted project must resolve to exactly one project for this agent."""
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/outboxreq"})
@@ -794,8 +822,14 @@ async def test_outbox_resource_requires_project(isolated_env):
         )
         agent_name = agent_result.data["name"]
 
-        try:
-            await client.read_resource(f"resource://outbox/{agent_name}")
-            pytest.fail("Should require project parameter")
-        except Exception as e:
-            assert "project" in str(e).lower()
+        uri = f"resource://outbox/{agent_name}"
+        result = parse_resource_json(await client.read_resource(uri))
+        assert result["agent"] == agent_name
+        await client.call_tool("ensure_project", {"human_key": "/second-outbox"})
+        second = await client.call_tool(
+            "register_agent",
+            {"project_key": "/second-outbox", "name": agent_name, "program": "test", "model": "test"},
+        )
+        assert second.data["name"] == agent_name
+        with pytest.raises(McpError, match="project parameter is required"):
+            await client.read_resource(uri)

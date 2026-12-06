@@ -237,7 +237,8 @@ async def test_file_reservation_enforcement_blocks_message_on_overlap(isolated_e
 
 
 @pytest.mark.asyncio
-async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
+@pytest.mark.parametrize("allow_notice", [True, False])
+async def test_force_release_file_reservation_stale(isolated_env, monkeypatch, allow_notice):
     monkeypatch.setenv("FILE_RESERVATION_INACTIVITY_SECONDS", "5")
     monkeypatch.setenv("FILE_RESERVATION_ACTIVITY_GRACE_SECONDS", "1")
     clear_settings_cache()
@@ -245,7 +246,7 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
         server = build_mcp_server()
         async with Client(server) as client:
             await client.call_tool("ensure_project", {"human_key": "/backend"})
-            await client.call_tool(
+            holder = await client.call_tool(
                 "register_agent",
                 {
                     "project_key": "Backend",
@@ -261,6 +262,15 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
                     "program": "codex",
                     "model": "gpt-5",
                     "name": "GreenLake",
+                },
+            )
+            await client.call_tool(
+                "set_contact_policy",
+                {
+                    "project_key": "Backend",
+                    "agent_name": "BlueLake",
+                    "registration_token": holder.data["registration_token"],
+                    "policy": "open" if allow_notice else "block_all",
                 },
             )
             reservation = await client.call_tool(
@@ -295,7 +305,16 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
                 },
             )
             assert force.data["released"] == 1
-            assert force.data["reservation"]["notified"] is True
+            assert force.data["reservation"]["notified"] is allow_notice
+            if not allow_notice:
+                alert = force.data["reservation"]["notification_alert"]
+                assert alert["code"] == "RESERVATION_RELEASE_NOTICE_FAILED"
+                async with get_session() as session:
+                    saved = await session.execute(
+                        text("SELECT code FROM agent_mail_operational_events WHERE id = :id"),
+                        {"id": alert["id"]},
+                    )
+                    assert saved.scalar_one() == alert["code"]
             resource = await client.read_resource("resource://file_reservations/backend?active_only=false")
             payload = json.loads(resource[0].text)
             released = next(item for item in payload if item["id"] == reservation_id)
@@ -309,7 +328,7 @@ async def test_force_release_file_reservation_stale(isolated_env, monkeypatch):
                 },
             )
             messages = inbox.structured_content.get("result", [])
-            assert any("Released stale lock" in msg["subject"] for msg in messages)
+            assert any("Released stale lock" in msg["subject"] for msg in messages) is allow_notice
     finally:
         clear_settings_cache()
 
@@ -501,7 +520,9 @@ async def test_search_and_summarize(isolated_env):
 @pytest.mark.asyncio
 async def test_attachment_conversion(isolated_env):
     storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    image_path = storage_root.parent / "temp.png"
+    project_root = storage_root / "projects" / "backend"
+    project_root.mkdir(parents=True, exist_ok=True)
+    image_path = project_root / "temp.png"
     image = Image.new("RGB", (2, 2), color=(255, 0, 0))
     image.save(image_path)
 
@@ -524,13 +545,12 @@ async def test_attachment_conversion(isolated_env):
                 "sender_name": "OrangeMountain",
                 "to": ["OrangeMountain"],
                 "subject": "Image",
-                "body_md": "Here is an image ![pic](%s)" % image_path,
-                "attachment_paths": [str(image_path)],
+                "body_md": "Here is an image ![pic](%s)" % image_path.name,
+                "attachment_paths": [image_path.name],
             },
         )
         attachments = (result.data.get("deliveries") or [{}])[0].get("payload", {}).get("attachments")
         assert attachments
-        project_root = storage_root / "projects" / "backend"
         attachment_files = list((project_root / "attachments").rglob("*.webp"))
         assert attachment_files
     image_path.unlink(missing_ok=True)
@@ -581,7 +601,9 @@ async def test_server_level_attachment_policy_override(isolated_env, monkeypatch
         _config.clear_settings_cache()
 
     storage_root = Path(get_settings().storage.root).expanduser().resolve()
-    image_path = storage_root.parent / "temp2.png"
+    project_root = storage_root / "projects" / "backend"
+    project_root.mkdir(parents=True, exist_ok=True)
+    image_path = project_root / "temp2.png"
     image = Image.new("RGB", (2, 2), color=(0, 255, 0))
     image.save(image_path)
 
@@ -605,8 +627,8 @@ async def test_server_level_attachment_policy_override(isolated_env, monkeypatch
                 "sender_name": "WhiteCat",
                 "to": ["WhiteCat"],
                 "subject": "ServerOverride",
-                "body_md": "Here ![pic](%s)" % image_path,
-                "attachment_paths": [str(image_path)],
+                "body_md": "Here ![pic](%s)" % image_path.name,
+                "attachment_paths": [image_path.name],
                 # Do not set convert_images; rely on server default
             },
         )

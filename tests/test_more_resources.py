@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastmcp import Client
 
@@ -38,3 +40,17 @@ async def test_core_resources(isolated_env):
         assert ires
 
 
+@pytest.mark.asyncio
+async def test_default_and_explicit_resource_format(isolated_env):
+    async with Client(build_mcp_server()) as client:
+        for path in ("config/environment", "projects", "tooling/directory", "tooling/schemas", "tooling/locks", "tooling/metrics"):
+            uri = f"resource://{path}"
+            default = await client.read_resource(uri)
+            explicit = await client.read_resource(f"{uri}?format=json")
+            assert default[0].mimeType == explicit[0].mimeType == "application/json"
+            default_payload = json.loads(default[0].text)
+            explicit_payload = json.loads(explicit[0].text)
+            if isinstance(default_payload, dict):
+                assert default_payload.keys() == explicit_payload.keys()
+            else:
+                assert default_payload == explicit_payload
