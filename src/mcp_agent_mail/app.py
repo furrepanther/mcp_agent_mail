@@ -45,6 +45,7 @@ from .config import Settings, get_settings
 from .bridge_identity import (
     BridgeIdentityError,
     configured_contract,
+    is_transport_mailbox,
     resolve_message_provenance,
     validate_local_owner,
     validate_local_project,
@@ -9612,12 +9613,49 @@ def build_mcp_server() -> FastMCP:
         external_sender_host = str(getattr(original, "external_sender_host", "") or "").strip()
         external_sender_name = str(getattr(original, "external_sender_name", "") or "").strip()
         external_project_key = str(getattr(original, "external_project_key", "") or "").strip()
-        default_reply_recipient = original_sender.name
-        if external_sender_host and external_sender_name:
-            default_reply_recipient = f"{external_sender_name}@{external_sender_host}"
-        to_names = to or [default_reply_recipient]
-        cc_list = cc or []
-        bcc_list = bcc or []
+        # Legacy relay rows can have a local transport sender and no recorded
+        # peer fields. Their body and a same-named local registration cannot
+        # establish a destination. Report this before creating any reply row.
+        remote_origin = (
+            is_transport_mailbox(original_sender.name)
+            or external_sender_host or external_sender_name or external_project_key
+            or original.external_message_id or original.bridge_dedupe_id or original.external_thread_id
+        )
+        if remote_origin:
+            try:
+                contract = configured_contract()
+                validate_peer_host(external_sender_host, contract)
+                validate_message_agent(external_sender_name, role="original reply author")
+                validate_peer_project(external_project_key, contract)
+            except BridgeIdentityError as exc:
+                alert = await _record_operational_event(
+                    event_kind="bridge_reply",
+                    project_key=project.human_key,
+                    actor_agent=sender.name,
+                    code="INVALID_REMOTE_PROVENANCE",
+                    error_type=exc.code,
+                    message_id=message_id,
+                )
+                raise ToolExecutionError(
+                    "INVALID_REMOTE_PROVENANCE",
+                    "Cannot route this reply using the recorded remote host, sender and project. "
+                    "Request a fresh delivery through the authenticated bridge.",
+                    data={"event_id": alert["id"], "message_id": message_id, "reason": exc.code},
+                ) from exc
+
+        def reply_recipients(names: Sequence[str]) -> list[str]:
+            # A peer author's bare name in a reply names the original author.
+            # Explicit project-qualified recipients keep their existing meaning.
+            return [
+                f"{external_sender_name}@{external_sender_host}"
+                if remote_origin and name.strip().casefold() == external_sender_name.casefold()
+                else name
+                for name in names
+            ]
+
+        to_names = reply_recipients(to or [external_sender_name or original_sender.name])
+        cc_list = reply_recipients(cc or [])
+        bcc_list = reply_recipients(bcc or [])
 
         # Match send_message: federated Name@Host recipients must be removed
         # before local/cross-project routing and queued through the bridge.
@@ -9635,12 +9673,6 @@ def build_mcp_server() -> FastMCP:
                 if _normalize_bridge_host(recipient["host_key"]) == _normalize_bridge_host(external_sender_host)
                 and recipient["agent_name"].casefold() == external_sender_name.casefold()
             ]
-            if bridged_reply_recipients and not external_project_key:
-                raise ToolExecutionError(
-                    "INVALID_REMOTE_PROVENANCE",
-                    "Bridged reply cannot be routed without the original remote project key.",
-                    recoverable=True,
-                )
             for recipient in bridged_reply_recipients:
                 # Do not fall back to the peer's default project for replies.
                 recipient["dest_project_key"] = external_project_key

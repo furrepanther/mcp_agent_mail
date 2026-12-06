@@ -106,7 +106,8 @@ async def test_name_at_host_queues_remote_delivery(isolated_env, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_thread(isolated_env, monkeypatch):
+@pytest.mark.parametrize("explicit_to", [False, True])
+async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_thread(isolated_env, monkeypatch, explicit_to):
     owner, _ = _set_bridge_host(monkeypatch, "Datacube")
     calls = []
 
@@ -153,6 +154,7 @@ async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_th
                 "message_id": inbound.data["id"],
                 "sender_name": owner,
                 "body_md": reply_body,
+                **({"to": ["RoseStone"]} if explicit_to else {}),
             },
         )
 
@@ -172,6 +174,50 @@ async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_th
         assert args["project_key"] == "/remote-origin-project"
         assert args["body_md"] == reply_body
         assert args["external_thread_id"] == "primus-thread-42"
+
+
+@pytest.mark.asyncio
+async def test_legacy_transport_reply_does_not_create_local_delivery(isolated_env):
+    from mcp_agent_mail.models import Agent, Message, MessageRecipient
+
+    project_key = "/home/Antigravity"
+    async with Client(build_mcp_server()) as client:
+        project = await client.call_tool("ensure_project", {"human_key": project_key})
+        owner = await client.call_tool(
+            "register_agent",
+            {"project_key": project_key, "name": "PurpleCanyon", "program": "test", "model": "test"},
+        )
+        # This historical row shape exists on Datacube. Its local mailbox and
+        # body label lack the authenticated source project required for replies.
+        async with get_session() as db:
+            sender = Agent(project_id=project.data["id"], name="TealCove", program="relay", model="test")
+            db.add(sender)
+            await db.flush()
+            original = Message(
+                project_id=sender.project_id, sender_id=sender.id,
+                subject="Legacy handoff", body_md="Cross-system request from Primus agent RoseStone.",
+            )
+            db.add(original)
+            await db.flush()
+            mid = original.id
+            db.add(MessageRecipient(message_id=mid, agent_id=owner.data["id"], kind="to"))
+            await db.commit()
+
+        for addressing in ({}, {"to": ["RoseStone"]}, {"to": ["RoseStone@Primus"]}):
+            with pytest.raises(ToolError, match="recorded remote host, sender and project"):
+                await client.call_tool("reply_message", {
+                    "project_key": project_key, "sender_name": "PurpleCanyon",
+                    "message_id": mid, "body_md": "Receipt", **addressing,
+                })
+
+        async with get_session() as db:
+            assert (await db.execute(text("SELECT count(*) FROM messages"))).scalar_one() == 1
+            assert (await db.execute(text("SELECT count(*) FROM agent_mail_bridge_deliveries"))).scalar_one() == 0
+            row = (await db.execute(
+                text("SELECT code, occurrences FROM agent_mail_operational_events WHERE message_id = :mid"),
+                {"mid": mid},
+            )).one()
+            assert tuple(row) == ("INVALID_REMOTE_PROVENANCE", 3)
 
 
 @pytest.mark.asyncio

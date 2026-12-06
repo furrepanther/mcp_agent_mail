@@ -90,6 +90,10 @@ def validate_peer_host(host_key: str, contract: BridgeContract) -> None:
         )
 
 
+def is_transport_mailbox(name: str) -> bool:
+    return _key(name) in {_key(mailbox) for mailbox in _TRANSPORT_MAILBOXES}
+
+
 def validate_message_agent(agent_name: str, *, role: str) -> None:
     normalized = _key(agent_name)
     if not normalized:
@@ -99,7 +103,7 @@ def validate_message_agent(agent_name: str, *, role: str) -> None:
             "BRIDGE_RETIRED_IDENTITY",
             f"{agent_name!r} is a retired Agent Mail identity and cannot be used as {role}.",
         )
-    if normalized in {_key(name) for name in _TRANSPORT_MAILBOXES}:
+    if is_transport_mailbox(agent_name):
         raise BridgeIdentityError(
             "BRIDGE_TRANSPORT_IDENTITY_MISUSED",
             f"{agent_name!r} is transport-mailbox metadata, not a {role} Agent Mail identity.",
