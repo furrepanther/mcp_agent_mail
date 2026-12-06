@@ -6321,6 +6321,30 @@ def build_mcp_server() -> FastMCP:
         agent = await _get_agent(project, agent_name)
         return _authenticate_agent_record(ctx, project, agent, provided_token, token_param=token_param, action=action)
 
+    async def _authenticate_message_author(
+        ctx: Context, project: Project, name: str, token: Optional[str], *, action: str,
+    ) -> Agent:
+        sender = await _authenticate_agent(
+            ctx, project, name, token, token_param="sender_token", action=action,
+        )
+        if is_transport_mailbox(sender.name):
+            # A mailbox credential identifies a local account. Cross-host delivery
+            # requires peer authentication and structured provenance at ingress.
+            alert = await _record_operational_event(
+                event_kind="bridge_ingress",
+                project_key=project.human_key,
+                actor_agent=sender.name,
+                correlation_id=action,
+                code="BRIDGE_AUTHENTICATED_INGRESS_REQUIRED",
+            )
+            raise ToolExecutionError(
+                "BRIDGE_AUTHENTICATED_INGRESS_REQUIRED",
+                "A transport mailbox cannot author mail. Use bridge_receive_message with "
+                "the peer credential, source author, project and stable delivery identifiers.",
+                data={"event_id": alert["id"]},
+            )
+        return sender
+
     def _authenticate_agent_record(
         ctx: Context, project: Project, agent: Agent, provided_token: Optional[str], *, token_param: str, action: str,
     ) -> Agent:
@@ -8027,6 +8051,9 @@ def build_mcp_server() -> FastMCP:
         """
         Send a Markdown message to one or more recipients and persist canonical and mailbox copies to Git.
 
+        This tool authenticates a local message author. Peer adapters must use
+        bridge_receive_message with a peer credential and the original project.
+
         Discovery
         ---------
         To discover available agent names for recipients, use: resource://agents/{project_key}
@@ -8298,13 +8325,8 @@ def build_mcp_server() -> FastMCP:
                 c.print(Panel(body, title=title, border_style="green"))
             except Exception:
                 logger.debug("Failed to log send_message call with rich console", exc_info=True)
-        sender = await _authenticate_agent(
-            ctx,
-            project,
-            sender_name,
-            sender_token,
-            token_param="sender_token",
-            action="send_message",
+        sender = await _authenticate_message_author(
+            ctx, project, sender_name, sender_token, action="send_message",
         )
         verified_sender = True
         # Enforce contact policies (per-recipient) with auto-allow heuristics
@@ -9536,6 +9558,8 @@ def build_mcp_server() -> FastMCP:
         - `thread_id` is taken from the original message if present; otherwise, the original id is used
         - Subject is prefixed with `subject_prefix` if not already present
         - Defaults `to` to the original sender if not explicitly provided
+        - A bare remote author's name resolves to the original host and project.
+        - Historical relay rows missing authenticated provenance require fresh peer delivery.
 
         Parameters
         ----------
@@ -9589,13 +9613,8 @@ def build_mcp_server() -> FastMCP:
         ```
         """
         project = await _get_project_by_identifier(project_key)
-        sender = await _authenticate_agent(
-            ctx,
-            project,
-            sender_name,
-            sender_token,
-            token_param="sender_token",
-            action="reply_message",
+        sender = await _authenticate_message_author(
+            ctx, project, sender_name, sender_token, action="reply_message",
         )
         settings_local = get_settings()
         original = await _get_visible_message(project, sender, message_id)

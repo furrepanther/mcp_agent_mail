@@ -177,6 +177,60 @@ async def test_reply_to_bridged_message_routes_to_remote_sender_and_preserves_th
 
 
 @pytest.mark.asyncio
+async def test_legacy_mailbox_sender_requires_authenticated_bridge_ingress(isolated_env):
+    from mcp_agent_mail.models import Agent
+
+    project_key = "/home/Antigravity"
+    async with Client(build_mcp_server()) as client:
+        project = await client.call_tool("ensure_project", {"human_key": project_key})
+        owner = await client.call_tool(
+            "register_agent",
+            {"project_key": project_key, "name": "PurpleCanyon", "program": "test", "model": "test"},
+        )
+        await client.call_tool("set_contact_policy", {
+            "project_key": project_key, "agent_name": "PurpleCanyon",
+            "registration_token": owner.data["registration_token"], "policy": "open",
+        })
+        async with get_session() as db:
+            db.add(Agent(project_id=project.data["id"], name="TealCove", program="old relay",
+                         model="test", registration_token="historical-test-mailbox"))
+            await db.commit()
+
+        # This is the deployed adapter's ordinary-mail payload shape.
+        envelope = {"project_key": project_key, "sender_name": "TealCove",
+                    "sender_token": "historical-test-mailbox", "to": ["PurpleCanyon"],
+                    "body_md": "Work order delivered by the peer adapter"}
+        for _ in range(2):
+            with pytest.raises(ToolError, match="Use bridge_receive_message"):
+                await client.call_tool("send_message", {**envelope, "subject": "Work order"})
+        async with get_session() as db:
+            assert (await db.execute(text("SELECT count(*) FROM messages"))).scalar_one() == 0
+            assert (await db.execute(text("SELECT count(*) FROM agent_mail_bridge_deliveries"))).scalar_one() == 0
+        events = _tool_list(await client.call_tool("list_agent_mail_operational_events", {
+            "project_key": project_key, "event_kind": "bridge_ingress", "status": "active",
+        }))
+        assert [(event["code"], event["occurrences"]) for event in events] == [
+            ("BRIDGE_AUTHENTICATED_INGRESS_REQUIRED", 2)
+        ]
+
+        await _upsert_peer(client, "Primus")
+        delivery = await client.call_tool("bridge_receive_message", {
+            "project_key": project_key, "peer_token": BRIDGE_TOKEN, "to": ["PurpleCanyon"],
+            "subject": "Work order", "body_md": envelope["body_md"],
+            "source_host": "Primus", "source_agent": "RoseStone", "source_project_key": "/home/antigravity",
+            "external_message_id": "test-work-order", "bridge_dedupe_id": "primus:test-work-order",
+        })
+        async with get_session() as db:
+            row = (await db.execute(text(
+                "SELECT external_sender_host, external_sender_name, external_project_key, "
+                "external_message_id, bridge_dedupe_id FROM messages WHERE id=:id"
+            ), {"id": delivery.data["id"]})).one()
+            assert tuple(row) == ("Primus", "RoseStone", "/home/antigravity", "test-work-order", "primus:test-work-order")
+        with pytest.raises(ToolError, match="Use bridge_receive_message"):
+            await client.call_tool("reply_message", {**envelope, "message_id": delivery.data["id"]})
+
+
+@pytest.mark.asyncio
 async def test_legacy_transport_reply_does_not_create_local_delivery(isolated_env):
     from mcp_agent_mail.models import Agent, Message, MessageRecipient
 
