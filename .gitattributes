@@ -1,3 +1,6 @@
 
 # Use bd merge for beads JSONL files
 .beads/issues.jsonl merge=beads
+
+# Preserve the exact bytes verified by the viewer vendor manifest.
+src/mcp_agent_mail/viewer_assets/vendor/* -text

@@ -4,10 +4,11 @@ from pathlib import Path
 
 import pytest
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.config import get_settings
-from mcp_agent_mail.db import ensure_schema, get_session
+from mcp_agent_mail.db import ensure_schema, get_engine, get_session
 from mcp_agent_mail.models import Agent, AgentLink, Project
 
 
@@ -30,17 +31,19 @@ async def test_contact_auto_allow_same_thread(isolated_env):
             {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"},
         )
 
-        # Seed thread with ack-required message (bypasses enforcement)
-        first = await client.call_tool(
-            "send_message",
-            {
-                "project_key": "Backend",
-                "sender_name": "GreenCastle",
-                "to": ["BlueLake"],
-                "subject": "ThreadSeed",
-                "body_md": "seed",
-                "ack_required": True,
-            },
+        seed = {
+            "project_key": "Backend", "sender_name": "GreenCastle", "to": ["BlueLake"],
+            "subject": "ThreadSeed", "body_md": "seed", "ack_required": True,
+        }
+        with pytest.raises(ToolError, match="Contact approval required"):
+            await client.call_tool("send_message", seed)
+        # BlueLake permits the first message, then restricts new conversations.
+        await client.call_tool(
+            "set_contact_policy", {"project_key": "Backend", "agent_name": "BlueLake", "policy": "open"}
+        )
+        first = await client.call_tool("send_message", seed)
+        await client.call_tool(
+            "set_contact_policy", {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"}
         )
         deliveries = first.data.get("deliveries") or []
         thread_id = deliveries[0]["payload"].get("thread_id") or deliveries[0]["payload"].get("id")
@@ -75,6 +78,7 @@ async def test_contact_auto_allow_same_thread(isolated_env):
             },
         )
         assert (third.data.get("deliveries") or [{}])[0].get("payload", {}).get("subject") == "Followup"
+        assert get_engine().sync_engine.pool.checkedout() == 0
 
 
 @pytest.mark.asyncio
@@ -91,7 +95,14 @@ async def test_external_cross_project_routing(isolated_env):
         await s.refresh(p2)
         assert p1.id is not None
         assert p2.id is not None
-        a_sender = Agent(project_id=p1.id, name="Alpha", program="codex", model="gpt-5", task_description="")
+        a_sender = Agent(
+            project_id=p1.id,
+            name="Alpha",
+            program="codex",
+            model="gpt-5",
+            task_description="",
+            registration_token="test-sender-token",
+        )
         b_recv = Agent(project_id=p2.id, name="Receiver", program="codex", model="gpt-5", task_description="")
         s.add(a_sender)
         s.add(b_recv)
@@ -118,6 +129,7 @@ async def test_external_cross_project_routing(isolated_env):
             {
                 "project_key": "Backend",
                 "sender_name": "Alpha",
+                "sender_token": "test-sender-token",
                 "to": ["project:ops#Receiver"],
                 "subject": "Cross",
                 "body_md": "hello",

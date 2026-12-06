@@ -568,6 +568,15 @@ async def test_send_message_with_valid_agents(isolated_env):
         )
         recipient_name = recipient_result.data["name"]
 
+        await client.call_tool("request_contact", {
+            "project_key": "/test/valid", "from_agent": sender_name, "to_agent": recipient_name,
+            "registration_token": sender_result.data["registration_token"],
+        })
+        approval = await client.call_tool("respond_contact", {
+            "project_key": "/test/valid", "from_agent": sender_name, "to_agent": recipient_name,
+            "registration_token": recipient_result.data["registration_token"], "accept": True,
+        })
+        assert approval.data["approved"]
         # Send message should succeed
         result = await client.call_tool(
             "send_message",

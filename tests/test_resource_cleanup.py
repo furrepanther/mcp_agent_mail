@@ -135,7 +135,7 @@ def test_open_repo_if_available_closes_on_validation_failure(tmp_path: Path):
     assert result2 is None, "Should return None for path outside any git repo"
 
 
-def test_open_repo_if_available_closes_on_working_tree_exception(tmp_path: Path):
+def test_open_repo_if_available_closes_on_working_tree_exception(tmp_path: Path, caplog):
     """Test that repo is closed if working_tree_dir access raises exception."""
     repo_path = tmp_path / "git_repo"
     repo_path.mkdir()
@@ -150,7 +150,7 @@ def test_open_repo_if_available_closes_on_working_tree_exception(tmp_path: Path)
         return original_close(self)
 
     # Mock working_tree_dir to raise an exception
-    with patch.object(Repo, 'close', tracked_close), patch.object(
+    with caplog.at_level("WARNING", logger="mcp_agent_mail.app"), patch.object(Repo, 'close', tracked_close), patch.object(
         Repo, 'working_tree_dir',
         property(lambda self: (_ for _ in ()).throw(OSError("mocked error")))
     ):
@@ -160,6 +160,7 @@ def test_open_repo_if_available_closes_on_working_tree_exception(tmp_path: Path)
     assert result is None, "Should return None when working_tree_dir fails"
     # And repo.close() should have been called to prevent file handle leak
     assert close_called, "repo.close() should be called when working_tree_dir fails"
+    assert any(record.message == "project_activity.repo_root_lookup_failed" for record in caplog.records)
 
 
 @pytest.mark.asyncio

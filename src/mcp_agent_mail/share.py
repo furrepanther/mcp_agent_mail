@@ -12,6 +12,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 from collections import defaultdict
 from contextlib import suppress
 from dataclasses import asdict, dataclass
@@ -1517,22 +1518,82 @@ def summarize_snapshot(
     }
 
 
+# Static viewers consume these fields. Transport receipts, credentials, search
+# caches and live attestation claims belong only in the source or a backup.
+_VIEWER_COLUMNS = {
+    "projects": "id slug human_key created_at archived_at",
+    "agents": "id project_id name program model task_description inception_ts last_active_ts attachments_policy contact_policy retired_at",
+    "messages": "id project_id sender_id thread_id topic subject body_md importance ack_required created_ts attachments external_sender_host external_sender_name external_project_key external_thread_id external_message_id",
+    "message_recipients": "message_id agent_id kind read_ts ack_ts",
+    "file_reservations": "id project_id agent_id path_pattern exclusive reason created_ts expires_ts released_ts",
+    "agent_links": "id a_project_id a_agent_id b_project_id b_agent_id status reason created_ts updated_ts expires_ts",
+    "project_sibling_suggestions": "project_a_id project_b_id",
+}
+
+
+def _copy_viewer_tables(source: Path, destination: Path) -> None:
+    """Copy viewer input from one consistent read transaction, including legacy schemas."""
+    conn = sqlite3.connect(destination, uri=True)
+    try:
+        conn.execute("ATTACH DATABASE ? AS source", (source.resolve().as_uri() + "?mode=ro",))
+        conn.execute("BEGIN")
+        for table, columns in _VIEWER_COLUMNS.items():
+            available = {row[1]: row[2] for row in conn.execute(f'PRAGMA source.table_info("{table}")')}
+            if not available:
+                continue
+            if table == "messages" and "attestation_version" in available:
+                for msg_id, version, body, digest in conn.execute(
+                    "SELECT id, attestation_version, body_md, body_sha256 FROM source.messages WHERE attestation_version != 0"
+                ):
+                    if version != 1 or hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
+                        raise ShareExportError(f"Cannot verify source attestation for message {msg_id}.")
+            selected = [name for name in columns.split() if name in available]
+            definitions = []
+            for name in selected:
+                if name == "id":
+                    definitions.append("id INTEGER PRIMARY KEY")
+                else:
+                    declared_type = available[name].replace('"', '""')
+                    definitions.append(f'"{name}" "{declared_type}"')
+            column_list = ", ".join(f'"{name}"' for name in selected)
+            conn.execute(f'CREATE TABLE "{table}" ({", ".join(definitions)})')
+            conn.execute(f'INSERT INTO "{table}" ({column_list}) SELECT {column_list} FROM source."{table}"')
+        conn.commit()
+    finally:
+        conn.close()
+
+
 def create_snapshot_context(
     *,
     source_database: Path,
     snapshot_path: Path,
     project_filters: Sequence[str],
     scrub_preset: str,
+    viewer_export: bool = False,
 ) -> SnapshotContext:
     """Materialize and prepare a snapshot for export."""
 
-    create_sqlite_snapshot(source_database, snapshot_path)
-    scope = apply_project_scope(snapshot_path, project_filters)
-    scrub_summary = scrub_snapshot(snapshot_path, preset=scrub_preset)
-    fts_enabled = build_search_indexes(snapshot_path)
-    build_materialized_views(snapshot_path)
-    create_performance_indexes(snapshot_path)
-    finalize_snapshot_for_export(snapshot_path)
+    preset = _normalize_scrub_preset(scrub_preset)
+    if snapshot_path.exists():
+        raise ShareExportError(f"Destination snapshot already exists at {snapshot_path}.")
+    snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep partial or unredacted databases private, even when a later phase fails.
+    with tempfile.TemporaryDirectory(dir=snapshot_path.parent) as staging:
+        private_copy = Path(staging) / "mailbox.sqlite3"
+        if not viewer_export or preset == "archive":
+            create_sqlite_snapshot(source_database, private_copy)
+        else:
+            _copy_viewer_tables(source_database, private_copy)
+        scope = apply_project_scope(private_copy, project_filters)
+        scrub_summary = scrub_snapshot(private_copy, preset=preset)
+        fts_enabled = build_search_indexes(private_copy)
+        build_materialized_views(private_copy)
+        create_performance_indexes(private_copy)
+        finalize_snapshot_for_export(private_copy)
+        try:
+            os.link(private_copy, snapshot_path)
+        except FileExistsError as exc:
+            raise ShareExportError(f"Destination snapshot already exists at {snapshot_path}.") from exc
     return SnapshotContext(
         snapshot_path=snapshot_path,
         scope=scope,

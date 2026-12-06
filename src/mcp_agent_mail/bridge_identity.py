@@ -1,0 +1,172 @@
+"""Canonical Datacube/Primus bridge identities and project boundaries.
+
+Owner identity, message sender, recipient, and transport mailbox are separate
+roles. A transport mailbox name must never be substituted for the sender or
+owner. This module contains pure validation only; it performs no registration
+or network operations.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class BridgeContract:
+    local_host: str
+    peer_host: str
+    local_owner: str
+    peer_owner: str
+    local_project: str
+    peer_project: str
+
+
+_CONTRACTS = {
+    "datacube": BridgeContract(
+        local_host="Datacube",
+        peer_host="Primus",
+        local_owner="PurpleCanyon",
+        peer_owner="RoseStone",
+        local_project="/home/Antigravity",
+        peer_project="/home/antigravity",
+    ),
+    "primus": BridgeContract(
+        local_host="Primus",
+        peer_host="Datacube",
+        local_owner="RoseStone",
+        peer_owner="PurpleCanyon",
+        local_project="/home/antigravity",
+        peer_project="/home/Antigravity",
+    ),
+}
+
+_RETIRED_IDENTITIES = frozenset(
+    {"AmberGrove", "GreenStone", "SwiftCat", "mister-fixit"}
+)
+_TRANSPORT_MAILBOXES = frozenset({"TealCove"})
+_ROSESTONE_BODY_PROVENANCE = re.compile(
+    r"(?m)^Cross-system request from Primus agent `RoseStone` to `PurpleCanyon`\.$"
+)
+
+
+class BridgeIdentityError(ValueError):
+    """A fail-closed bridge identity or project-contract violation."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+def _key(value: str) -> str:
+    return str(value or "").strip().casefold()
+
+
+def configured_contract(host_key: str | None = None) -> BridgeContract:
+    configured = (host_key if host_key is not None else os.getenv("AGENT_MAIL_HOST_KEY", "")).strip()
+    contract = _CONTRACTS.get(_key(configured))
+    if contract is None:
+        raise BridgeIdentityError(
+            "BRIDGE_HOST_UNCONFIGURED",
+            "AGENT_MAIL_HOST_KEY must be exactly Datacube or Primus; refusing host-name guessing.",
+        )
+    return contract
+
+
+def validate_local_owner(agent_name: str, contract: BridgeContract) -> None:
+    if _key(agent_name) != _key(contract.local_owner):
+        raise BridgeIdentityError(
+            "BRIDGE_LOCAL_OWNER_MISMATCH",
+            f"Local bridge owner must be {contract.local_owner!r}; received {agent_name!r}.",
+        )
+
+
+def validate_peer_host(host_key: str, contract: BridgeContract) -> None:
+    if _key(host_key) != _key(contract.peer_host):
+        raise BridgeIdentityError(
+            "BRIDGE_PEER_HOST_MISMATCH",
+            f"Bridge peer must be {contract.peer_host!r}; received {host_key!r}.",
+        )
+
+
+def validate_message_agent(agent_name: str, *, role: str) -> None:
+    normalized = _key(agent_name)
+    if not normalized:
+        raise BridgeIdentityError("BRIDGE_AGENT_REQUIRED", f"{role} agent is required.")
+    if normalized in {_key(name) for name in _RETIRED_IDENTITIES}:
+        raise BridgeIdentityError(
+            "BRIDGE_RETIRED_IDENTITY",
+            f"{agent_name!r} is a retired Agent Mail identity and cannot be used as {role}.",
+        )
+    if normalized in {_key(name) for name in _TRANSPORT_MAILBOXES}:
+        raise BridgeIdentityError(
+            "BRIDGE_TRANSPORT_IDENTITY_MISUSED",
+            f"{agent_name!r} is transport-mailbox metadata, not a {role} Agent Mail identity.",
+        )
+
+
+def validate_transport_mailbox(mailbox: str) -> None:
+    normalized = _key(mailbox)
+    if not normalized:
+        raise BridgeIdentityError("BRIDGE_TRANSPORT_MAILBOX_REQUIRED", "Transport mailbox is required when supplied.")
+    if normalized in {_key(name) for name in _RETIRED_IDENTITIES}:
+        raise BridgeIdentityError(
+            "BRIDGE_RETIRED_TRANSPORT_IDENTITY",
+            f"{mailbox!r} is retired and cannot be used as transport-mailbox metadata.",
+        )
+
+
+def resolve_message_provenance(
+    *,
+    source_agent: str,
+    source_host: str,
+    body_md: str,
+    transport_mailbox: str | None,
+    contract: BridgeContract,
+) -> tuple[str, str | None]:
+    """Resolve author and transport mailbox without conflating their roles.
+
+    Older bridge payloads placed TealCove in ``source_agent`` even though the
+    authenticated message body names RoseStone as its author. Accept that
+    legacy envelope only when the canonical Primus-to-PurpleCanyon provenance
+    line is present in the body; preserve TealCove separately as transport
+    metadata. Authentication of the Primus peer remains the caller's job.
+    """
+    author = str(source_agent or "").strip()
+    mailbox = str(transport_mailbox or "").strip() or None
+    if _key(author) == _key("TealCove"):
+        if mailbox and _key(mailbox) != _key(author):
+            raise BridgeIdentityError(
+                "BRIDGE_TRANSPORT_SOURCE_MISMATCH",
+                "A TealCove source envelope must identify TealCove as its transport mailbox.",
+            )
+        if _key(source_host) != _key(contract.peer_host) or not _ROSESTONE_BODY_PROVENANCE.search(body_md or ""):
+            raise BridgeIdentityError(
+                "BRIDGE_SOURCE_PROVENANCE_UNVERIFIABLE",
+                "TealCove is transport metadata; the authenticated Primus body must identify RoseStone as author.",
+            )
+        author = contract.peer_owner
+        mailbox = "TealCove"
+    validate_message_agent(author, role="message source")
+    if mailbox:
+        validate_transport_mailbox(mailbox)
+    return author, mailbox
+
+
+def validate_local_project(project_key: str, contract: BridgeContract) -> None:
+    normalized = str(project_key or "").strip()
+    if not normalized:
+        raise BridgeIdentityError(
+            "BRIDGE_LOCAL_PROJECT_REQUIRED",
+            "A non-empty local project key is required for bridge delivery.",
+        )
+
+
+def validate_peer_project(project_key: str, contract: BridgeContract) -> None:
+    normalized = str(project_key or "").strip()
+    if not normalized:
+        raise BridgeIdentityError(
+            "BRIDGE_PEER_PROJECT_REQUIRED",
+            "A non-empty peer project key is required; refusing blank-project delivery.",
+        )
