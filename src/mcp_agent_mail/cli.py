@@ -3583,39 +3583,9 @@ def projects_discovery_init(
 
 
 def _parse_bridge_mcp_response(raw_text: str) -> Any:
-    raw = str(raw_text or "").strip()
-    if not raw:
-        raise RuntimeError("empty MCP response body")
-    if raw.startswith("{"):
-        payload = json.loads(raw)
-    else:
-        data_lines = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
-        if not data_lines:
-            raise RuntimeError(f"unsupported MCP response body: {raw[:200]}")
-        payload = json.loads("\n".join(data_lines))
-    if not isinstance(payload, dict):
-        raise RuntimeError("MCP response is not a JSON object")
-    if "error" in payload:
-        raise RuntimeError(f"MCP error: {payload['error']}")
-    result = payload.get("result")
-    if not isinstance(result, dict):
-        return result
-    structured = result.get("structuredContent")
-    if structured is not None:
-        if isinstance(structured, dict) and "result" in structured:
-            return structured["result"]
-        return structured
-    for item in result.get("content") or []:
-        if not isinstance(item, dict) or item.get("type") != "text":
-            continue
-        text_value = str(item.get("text") or "").strip()
-        if not text_value:
-            continue
-        try:
-            return json.loads(text_value)
-        except json.JSONDecodeError:
-            return text_value
-    return result
+    from .app import _parse_mcp_tool_payload
+
+    return _parse_mcp_tool_payload(raw_text)
 
 
 def _call_local_agent_mail_tool(api_url: str, tool_name: str, arguments: dict[str, Any], timeout_s: float) -> Any:
@@ -3640,7 +3610,7 @@ def mail_bridge_flush(
     api_url: Annotated[str, typer.Option("--api-url", help="Local Agent Mail MCP HTTP endpoint.")] = "http://127.0.0.1:8766/api/",
     dest_host: Annotated[str, typer.Option("--dest-host", help="Optional destination host filter.")] = "",
     limit: Annotated[int, typer.Option("--limit", help="Maximum deliveries to process this run.")] = 25,
-    max_attempts: Annotated[int, typer.Option("--max-attempts", help="Maximum transport attempts before failed.")] = 10,
+    max_attempts: Annotated[int, typer.Option("--max-attempts", help="Attempt threshold for parking an unavailable peer or recording a terminal error.")] = 10,
     timeout_s: Annotated[float, typer.Option("--timeout-s", help="Peer API request timeout.")] = 10.0,
     include_blocked: Annotated[bool, typer.Option("--include-blocked/--skip-blocked")] = True,
 ) -> None:
@@ -3671,7 +3641,7 @@ def mail_bridge_transport_loop(
     limit: Annotated[int, typer.Option("--limit", help="Maximum deliveries per flush.")] = int(
         os.getenv("AGENT_MAIL_BRIDGE_TRANSPORT_LIMIT", "25")
     ),
-    max_attempts: Annotated[int, typer.Option("--max-attempts", help="Maximum transport attempts before failed.")] = int(
+    max_attempts: Annotated[int, typer.Option("--max-attempts", help="Attempt threshold for parking an unavailable peer or recording a terminal error.")] = int(
         os.getenv("AGENT_MAIL_BRIDGE_TRANSPORT_MAX_ATTEMPTS", "10")
     ),
     timeout_s: Annotated[float, typer.Option("--timeout-s", help="Peer API request timeout.")] = float(

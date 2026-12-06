@@ -428,6 +428,7 @@ async def test_live_peer_http_recovery_marks_durable_delivery_complete(isolated_
     api_url = f"http://127.0.0.1:{port}/api/"
     startup_complete = asyncio.Event()
     received = []
+    peer_ready = asyncio.Event()
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -435,6 +436,10 @@ async def test_live_peer_http_recovery_marks_durable_delivery_complete(isolated_
         yield
 
     peer_app = FastAPI(lifespan=lifespan)
+
+    @peer_app.get("/health/readiness")
+    async def readiness():
+        return {"status": "ready" if peer_ready.is_set() else "starting"}
 
     @peer_app.post("/api/")
     async def receive_bridge_call(request: Request):
@@ -484,17 +489,28 @@ async def test_live_peer_http_recovery_marks_durable_delivery_complete(isolated_
 
             # The port is reserved but not listening: the production HTTP client
             # must record the connection refusal as a retry, not a delivery.
-            failed = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=3)
+            failed = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=2)
             assert failed["retry"] == 1
             assert failed["delivered"] == 0
             assert "connection" in failed["results"][0]["last_error"].casefold()
+
+            parked = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=2)
+            assert parked["waiting_for_peer"] == 1
+            assert parked["results"][0]["attempts"] == 2
+            offline = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=2)
+            assert offline["processed"] == 0
 
             listener.listen(16)
             serve_task = asyncio.create_task(live_server.serve(sockets=[listener]))
             await asyncio.wait_for(startup_complete.wait(), timeout=5)
 
-            recovered = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=3)
+            starting = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=2)
+            assert starting["processed"] == 0
+            assert not received
+            peer_ready.set()
+            recovered = await app_module._flush_bridge_deliveries_once(limit=1, max_attempts=2)
             assert recovered["delivered"] == 1
+            assert recovered["results"][0]["attempts"] == 3
             assert recovered["results"][0]["transport_state"] == "delivered"
             assert recovered["results"][0]["remote_message_id"] == "primus-live-901"
 
@@ -915,7 +931,12 @@ async def test_intake_validation_failure_is_visible(isolated_env, monkeypatch, o
 
 
 @pytest.mark.parametrize("sse", [False, True])
-def test_peer_mcp_tool_failure_never_returns_content(sse):
+@pytest.mark.parametrize("entrypoint", ["server", "cli"])
+def test_peer_mcp_tool_failure_never_returns_content(sse, entrypoint):
+    from mcp_agent_mail.cli import _parse_bridge_mcp_response
+
+    parse = app_module._parse_mcp_tool_payload if entrypoint == "server" else _parse_bridge_mcp_response
+
     def envelope(result):
         message = json.dumps({"jsonrpc": "2.0", "id": 1, "result": result})
         return f"event: message\ndata: {message}\n\n" if sse else message
@@ -923,8 +944,8 @@ def test_peer_mcp_tool_failure_never_returns_content(sse):
     diagnostic = "Private request details"
     failure = {"isError": True, "content": [{"type": "text", "text": diagnostic}]}
     with pytest.raises(RuntimeError, match="Peer MCP tool reported failure") as exc:
-        app_module._parse_mcp_tool_payload(envelope(failure))
+        parse(envelope(failure))
     assert diagnostic not in str(exc.value)
     receipt = {"id": 9}
     for flag in ({}, {"isError": False}):
-        assert app_module._parse_mcp_tool_payload(envelope({**flag, "structuredContent": receipt})) == receipt
+        assert parse(envelope({**flag, "structuredContent": receipt})) == receipt

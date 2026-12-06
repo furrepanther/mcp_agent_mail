@@ -4885,6 +4885,42 @@ async def _bridge_flush_candidate_ids(
         cursor = tuple(rows[-1])
 
 
+async def _waiting_bridge_peer_readiness(dest_host: str, timeout_s: float) -> dict[tuple[str, str], bool]:
+    """Check each parked peer once per sweep, outside any database transaction."""
+    peer = AgentMailPeer
+    delivery = AgentMailBridgeDelivery
+    query = (
+        select(peer.host_key, peer.api_url)
+        .join(delivery, func.lower(delivery.dest_host) == func.lower(peer.host_key))
+        .where(peer.enabled.is_(True), delivery.status == "waiting_for_peer")
+        .distinct()
+    )
+    if dest_host:
+        query = query.where(func.lower(peer.host_key) == dest_host.strip().lower())
+    async with get_session() as session:
+        peers = (await session.execute(query)).all()
+    readiness = {}
+    for host, api_url in peers:
+        api_url = api_url.strip()
+        route = (host.casefold(), api_url)
+        readiness[route] = False
+        try:
+            validate_peer_host(host, configured_contract())
+            _validate_bridge_api_url(api_url)
+        except (BridgeIdentityError, ToolExecutionError, ValueError):
+            continue
+        url = urlsplit(api_url)._replace(path="/health/readiness").geturl()
+        try:
+            async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
+                response = await client.get(url)
+            if response.status_code == 200:
+                payload = response.json()
+                readiness[route] = isinstance(payload, dict) and payload.get("status") == "ready"
+        except (httpx.RequestError, ValueError):
+            pass
+    return readiness
+
+
 async def _flush_bridge_deliveries_once(
     *,
     dest_host: str = "",
@@ -4899,7 +4935,8 @@ async def _flush_bridge_deliveries_once(
     max_attempts = max(1, min(100, int(max_attempts)))
     timeout_s = max(1.0, min(60.0, float(timeout_s)))
     stale_cutoff = _naive_utc() - timedelta(seconds=max(30, stale_sending_after_s))
-    wanted_statuses = {"queued", "retry"}
+    peer_readiness = await _waiting_bridge_peer_readiness(dest_host, timeout_s)
+    wanted_statuses = {"queued", "retry", "waiting_for_peer"}
     if include_blocked:
         wanted_statuses.add("blocked")
     results: list[dict[str, Any]] = []
@@ -5072,9 +5109,16 @@ async def _flush_bridge_deliveries_once(
                 processed += 1
                 continue
 
+            route = (peer.host_key.casefold(), peer.api_url.strip())
+            ready = peer_readiness.get(route)
+            if ready is False or (current_status == "waiting_for_peer" and ready is not True):
+                continue
             retryable_states = ["queued", "retry"] + (["blocked"] if include_blocked else [])
+            if current_status == "waiting_for_peer":
+                retryable_states.append(current_status)
             claim = _sa_update(AgentMailBridgeDelivery).where(
                 AgentMailBridgeDelivery.id == current.id,
+                AgentMailBridgeDelivery.attempts == current.attempts,
                 _sa_or(
                     AgentMailBridgeDelivery.status.in_(retryable_states),
                     _sa_and(
@@ -5160,8 +5204,16 @@ async def _flush_bridge_deliveries_once(
             if not remote_message_id:
                 raise RuntimeError("peer response did not prove durable message receipt")
         except Exception as exc:
-            state = "failed" if attempt_count >= max_attempts else "retry"
-            changes = {"status": state, "last_error": _redact_peer_secret(str(exc), peer_token)}
+            transient = isinstance(exc, httpx.TransportError) or (
+                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in {502, 503, 504}
+            )
+            state = "retry"
+            if attempt_count >= max_attempts:
+                state = "waiting_for_peer" if transient else "failed"
+            if transient:
+                peer_readiness[route] = False
+            detail = str(exc) or type(exc).__name__
+            changes = {"status": state, "last_error": _redact_peer_secret(detail, peer_token)}
             duplicate = False
         else:
             state = "delivered"
@@ -5205,6 +5257,7 @@ async def _flush_bridge_deliveries_once(
         "delivered": sum(1 for item in results if item.get("transport_state") == "delivered"),
         "superseded": sum(1 for item in results if item.get("transport_state") == "superseded"),
         "blocked": sum(1 for item in results if item.get("transport_state") == "blocked"),
+        "waiting_for_peer": sum(1 for item in results if item.get("transport_state") == "waiting_for_peer"),
         "retry": sum(1 for item in results if item.get("transport_state") == "retry"),
         "failed": sum(1 for item in results if item.get("transport_state") == "failed"),
         "results": results,
