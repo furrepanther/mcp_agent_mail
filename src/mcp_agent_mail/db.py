@@ -873,6 +873,8 @@ def _setup_fts(connection: Any) -> None:
         "ALTER TABLE agents ADD COLUMN retired_at DATETIME DEFAULT NULL",
         "ALTER TABLE projects ADD COLUMN archived_at DATETIME DEFAULT NULL",
         "ALTER TABLE agents ADD COLUMN registration_token VARCHAR(64) DEFAULT NULL",
+        "ALTER TABLE agent_links ADD COLUMN intro_request_key VARCHAR(32) DEFAULT NULL",
+        "ALTER TABLE agent_links ADD COLUMN intro_message_id INTEGER DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN topic VARCHAR(64) DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN external_sender_host VARCHAR(64) DEFAULT NULL",
         "ALTER TABLE messages ADD COLUMN external_sender_name VARCHAR(128) DEFAULT NULL",

@@ -4527,6 +4527,10 @@ async def _get_agents_batch_lenient(project: Project, names: Sequence[str]) -> d
     return resolved
 
 
+class _ContactIntroSuperseded(Exception):
+    """Another request stored the introduction or the contact has changed."""
+
+
 async def _create_message(
     project: Project,
     sender: Agent,
@@ -4554,6 +4558,7 @@ async def _create_message(
     derive_revision: bool = True,
     notification_state: str = "not_requested",
     notification_error: str = "",
+    contact_intro: tuple[int, str] | None = None,
 ) -> Message:
     if project.id is None:
         raise ValueError("Project must have an id before creating messages.")
@@ -4639,6 +4644,30 @@ async def _create_message(
         session.add(message)
         await session.flush()
         assert message.id is not None
+        if contact_intro is not None:
+            link_id, request_key = contact_intro
+            receipt = await session.execute(
+                _sa_update(AgentLink).where(
+                    AgentLink.id == link_id,
+                    AgentLink.intro_request_key == request_key,
+                    AgentLink.status == "pending",
+                    AgentLink.intro_message_id.is_(None),
+                ).values(intro_message_id=message.id)
+            )
+            if receipt.rowcount != 1:
+                raise _ContactIntroSuperseded()
+            # Resolve a pre-commit failure with the durable message receipt.
+            # Later archive/notification failures have their own message ID.
+            now = _naive_utc()
+            await session.execute(
+                _sa_update(AgentMailOperationalEvent).where(
+                    AgentMailOperationalEvent.event_kind == "contact_intro",
+                    AgentMailOperationalEvent.correlation_id == request_key,
+                    AgentMailOperationalEvent.actor_agent == sender.name,
+                    AgentMailOperationalEvent.message_id.is_(None),
+                    AgentMailOperationalEvent.status == "active",
+                ).values(status="resolved", resolved_ts=now, last_seen_ts=now)
+            )
         for recipient, kind in recipients:
             assert recipient.id is not None
             entry = MessageRecipient(message_id=message.id, agent_id=recipient.id, kind=kind)
@@ -6611,6 +6640,7 @@ def build_mcp_server() -> FastMCP:
         thread_id: Optional[str],
         topic: Optional[str] = None,
         supersedes_message_id: object | None = None,
+        contact_intro: tuple[int, str] | None = None,
     ) -> dict[str, Any]:
         # Re-fetch settings at call time so tests that mutate env + clear cache take effect
         settings = get_settings()
@@ -6756,6 +6786,7 @@ def build_mcp_server() -> FastMCP:
                 attachments_meta,
                 topic=topic,
                 supersedes_message_id=supersedes_message_id,
+                contact_intro=contact_intro,
                 notification_state=(
                     "disabled" if not settings.notifications.enabled
                     else "pending" if to_agents or cc_agents else "not_requested"
@@ -10061,7 +10092,6 @@ def build_mcp_server() -> FastMCP:
         now = datetime.now(timezone.utc)
         naive_now = _naive_utc(now)
         exp = naive_now + timedelta(seconds=max(60, ttl_seconds))
-        should_notify = False
         async with get_session() as s:
             # upsert link
             existing = await s.execute(
@@ -10076,11 +10106,15 @@ def build_mcp_server() -> FastMCP:
             if link:
                 previous_status = link.status
                 link.status = "pending"
-                link.reason = reason
+                # A retried introduction must carry the original request body.
+                if previous_status != "pending" or not link.intro_request_key or link.intro_message_id is not None:
+                    link.reason = reason
                 link.updated_ts = naive_now
                 link.expires_ts = exp
                 s.add(link)
-                should_notify = previous_status != "pending"
+                if previous_status != "pending":
+                    link.intro_request_key = uuid.uuid4().hex
+                    link.intro_message_id = None
             else:
                 link = AgentLink(
                     a_project_id=project.id or 0,
@@ -10088,13 +10122,13 @@ def build_mcp_server() -> FastMCP:
                     b_project_id=target_project.id or 0,
                     b_agent_id=b.id or 0,
                     status="pending",
+                    intro_request_key=uuid.uuid4().hex,
                     reason=reason,
                     created_ts=naive_now,
                     updated_ts=naive_now,
                     expires_ts=exp,
                 )
                 s.add(link)
-                should_notify = True
             try:
                 await s.commit()
             except IntegrityError:
@@ -10111,39 +10145,69 @@ def build_mcp_server() -> FastMCP:
                 link = existing.scalars().first()
                 if link is None:
                     raise
-                link.status = "pending"
-                link.reason = reason
-                link.updated_ts = naive_now
-                link.expires_ts = exp
-                s.add(link)
-                await s.commit()
-                should_notify = False
+            await s.refresh(link)
+            link_id = link.id
+            request_key = link.intro_request_key
+            intro_body = link.reason or f"{a.name} requests permission to contact {b.name}."
+            needs_intro = bool(request_key and link.intro_message_id is None and link.status == "pending")
 
         intro_alerts = []
-        if should_notify:
-            # Send an intro message with ack_required.
-            subject = f"Contact request from {a.name}"
-            body = reason or f"{a.name} requests permission to contact {b.name}."
-            intro = await _deliver_message(
-                ctx,
-                "request_contact",
-                target_project,
-                a,
-                [b.name],
-                [],
-                [],
-                subject,
-                body,
-                None,
-                None,
-                importance="normal",
-                ack_required=True,
-                thread_id=None,
-            )
-            if intro.get("error"):
-                raise ToolExecutionError("CONTACT_INTRO_FAILED", "Contact is pending. Its introduction was not stored.", data=intro)
-            intro_alerts = intro.get("alerts", [])
-        return {"alerts": intro_alerts, "from": a.name, "from_project": project.human_key, "to": b.name, "to_project": target_project.human_key, "status": "pending", "expires_ts": _iso(exp)}
+        scope = dict(
+            project_key=project.human_key, actor_agent=a.name, target_agent=b.name,
+            correlation_id=request_key or "",
+        )
+        if needs_intro:
+            try:
+                intro = await _deliver_message(
+                    ctx, "request_contact", target_project, a, [b.name], [], [],
+                    f"Contact request from {a.name}",
+                    intro_body,
+                    None, None, importance="normal", ack_required=True, thread_id=None,
+                    contact_intro=(link_id, request_key),
+                )
+                if intro.get("error"):
+                    raise ToolExecutionError(
+                        "CONTACT_INTRO_FAILED", "Contact is pending. Its introduction was not stored.", data=intro
+                    )
+                intro_alerts.extend(intro.get("alerts", []))
+            except _ContactIntroSuperseded:
+                pass
+            except Exception as exc:
+                async with get_session() as s:
+                    stored = await s.get(AgentLink, link_id)
+                    message_id = stored.intro_message_id if stored and stored.intro_request_key == request_key else None
+                alert = await _record_operational_event(
+                    **scope, event_kind="contact_intro", code="CONTACT_INTRO_FAILED",
+                    error_type=type(exc).__name__, message_id=message_id,
+                )
+                receipt = {"event_id": alert["id"], "message_id": message_id}
+                if isinstance(exc, ToolExecutionError):
+                    exc.data.update(receipt)
+                    raise
+                raise ToolExecutionError(
+                    "CONTACT_INTRO_FAILED", "Contact introduction did not finish.", data=receipt,
+                ) from exc
+        async with get_session() as s:
+            stored = await s.get(AgentLink, link_id)
+            if stored is None:
+                raise ToolExecutionError("CONTACT_LINK_MISSING", "The requested contact no longer exists.")
+            if stored.intro_request_key:
+                active = await s.execute(select(AgentMailOperationalEvent).where(
+                    AgentMailOperationalEvent.event_kind == "contact_intro",
+                    AgentMailOperationalEvent.correlation_id == stored.intro_request_key,
+                    AgentMailOperationalEvent.status == "active",
+                ))
+                intro_alerts.extend(_operational_event_dict(event) for event in active.scalars())
+            intro_state = "pending" if stored.intro_request_key else "unverified"
+            if stored.intro_message_id is not None:
+                intro_state = "stored"
+            return {
+                "intro_delivery_state": intro_state,
+                "alerts": intro_alerts, "from": a.name, "from_project": project.human_key,
+                "to": b.name, "to_project": target_project.human_key, "status": stored.status,
+                "expires_ts": _iso(stored.expires_ts) if stored.expires_ts else None,
+                "intro_message_id": stored.intro_message_id,
+            }
 
     @mcp.tool(name="respond_contact")
     @_instrument_tool(

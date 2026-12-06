@@ -279,6 +279,9 @@ class AgentLink(SQLModel, table=True):
     b_project_id: int = Field(foreign_key="projects.id", index=True)
     b_agent_id: int = Field(foreign_key="agents.id", index=True)
     status: str = Field(default="pending", max_length=16)  # pending | approved | blocked
+    # Legacy links have no request key and cannot be replayed automatically.
+    intro_request_key: Optional[str] = Field(default=None, max_length=32)
+    intro_message_id: Optional[int] = Field(default=None)
     reason: str = Field(default="", max_length=512)
     created_ts: datetime = Field(default_factory=_utcnow_naive)
     updated_ts: datetime = Field(default_factory=_utcnow_naive)

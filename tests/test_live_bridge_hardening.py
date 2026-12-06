@@ -949,3 +949,81 @@ def test_peer_mcp_tool_failure_never_returns_content(sse, entrypoint):
     receipt = {"id": 9}
     for flag in ({}, {"isError": False}):
         assert parse(envelope({**flag, "structuredContent": receipt})) == receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("committed", [False, True], ids=["before-commit", "after-commit"])
+async def test_contact_intro_retry_preserves_receipt_and_failure(isolated_env, monkeypatch, committed):
+    configure(monkeypatch)
+    project = "/home/Antigravity"
+    server = build_mcp_server()
+    async with Client(server) as client:
+        requester = await setup(client)
+        await client.call_tool("register_agent", {
+            "project_key": project, "name": "RoseStone", "program": "workx", "model": "local-test",
+        })
+        request = {
+            "project_key": project, "from_agent": "PurpleCanyon", "to_agent": "RoseStone",
+            "registration_token": requester, "reason": "Confirm directed contact.",
+        }
+        original = app_module._create_message
+
+        async def interrupted(*args, **kwargs):
+            if committed:
+                await original(*args, **kwargs)
+            raise OSError("private contact storage fault")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(app_module, "_create_message", interrupted)
+            with pytest.raises(ToolError, match="Contact introduction did not finish"):
+                await client.call_tool("request_contact", request)
+        query = {"project_key": project, "event_kind": "contact_intro", "status": "active"}
+        events = tool_rows(await client.call_tool("list_agent_mail_operational_events", query))
+        assert len(events) == 1 and events[0]["code"] == "CONTACT_INTRO_FAILED"
+        assert bool(events[0]["message_id"]) == committed
+        retry = {**request, "reason": ""}
+        first, second = await asyncio.gather(
+            client.call_tool("request_contact", retry), client.call_tool("request_contact", retry),
+        )
+        assert first.data["status"] == second.data["status"] == "pending"
+        assert first.data["intro_delivery_state"] == second.data["intro_delivery_state"] == "stored"
+        assert first.data["intro_message_id"] == second.data["intro_message_id"]
+        assert first.data["intro_message_id"] > 0
+        async with app_module.get_session() as session:
+            messages = (await session.execute(app_module.select(app_module.Message).where(
+                app_module.Message.subject == "Contact request from PurpleCanyon"
+            ))).scalars().all()
+            assert len(messages) == 1 and messages[0].id == first.data["intro_message_id"]
+            assert messages[0].body_md == request["reason"]
+        for result in (first, second):
+            alerts = result.data["alerts"]
+            assert [e["id"] for e in alerts] == ([events[0]["id"]] if committed else [])
+        active = tool_rows(await client.call_tool("list_agent_mail_operational_events", query))
+        assert bool(active) == committed
+
+
+@pytest.mark.asyncio
+async def test_historical_pending_contact_does_not_send_another_intro(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    async with Client(build_mcp_server()) as client:
+        project = "/home/Antigravity"
+        requester = await setup(client)
+        await client.call_tool("register_agent", {
+            "project_key": project, "name": "RoseStone", "program": "workx", "model": "local-test",
+        })
+        request = {
+            "project_key": project, "from_agent": "PurpleCanyon", "to_agent": "RoseStone",
+            "registration_token": requester,
+        }
+        first = (await client.call_tool("request_contact", request)).data
+        assert first["intro_delivery_state"] == "stored"
+        async with app_module.get_session() as session:
+            link = (await session.execute(app_module.select(app_module.AgentLink))).scalar_one()
+            link.intro_request_key = None
+            link.intro_message_id = None
+            await session.commit()
+        again = (await client.call_tool("request_contact", request)).data
+        assert again["status"] == "pending" and again["intro_delivery_state"] == "unverified"
+        assert again["intro_message_id"] is None
+        async with app_module.get_session() as session:
+            assert (await session.execute(app_module.select(app_module.Message.id))).scalar_one() == first["intro_message_id"]
