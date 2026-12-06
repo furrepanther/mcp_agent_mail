@@ -5036,7 +5036,11 @@ async def _flush_bridge_deliveries_once(
             remote_message_id = ""
             duplicate = False
             if isinstance(remote_payload, dict):
-                remote_message_id = str(remote_payload.get("id") or "")
+                receipt_id = remote_payload.get("id")
+                if isinstance(receipt_id, str):
+                    remote_message_id = receipt_id.strip()
+                elif type(receipt_id) is int and receipt_id > 0:
+                    remote_message_id = str(receipt_id)
                 duplicate = bool(remote_payload.get("duplicate"))
             if not remote_message_id:
                 raise RuntimeError("peer response did not prove durable message receipt")

@@ -292,11 +292,12 @@ async def test_outbound_flush_blocks_missing_peer_token(isolated_env, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_unreachable_peer_retries_same_delivery_then_recovers(isolated_env, monkeypatch):
+@pytest.mark.parametrize("bad_receipt", [{}, {"id": True}, {"id": {"id": 42}}, {"id": []}, {"id": "   "}, {"id": -1}])
+async def test_unreachable_peer_retries_same_delivery_then_recovers(isolated_env, monkeypatch, bad_receipt):
     configure(monkeypatch)
     server = build_mcp_server()
     calls = []
-    outcomes = [ConnectionError("peer tunnel unavailable"), {}, {"id": 512}]
+    outcomes = [ConnectionError("peer tunnel unavailable"), bad_receipt, {"id": 512}]
 
     async def flaky_peer(**kwargs):
         calls.append(kwargs)
