@@ -2576,12 +2576,23 @@ async def _record_operational_event(
     event_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     for _ in range(2):
         async with get_session() as session:
-            result = await session.execute(
-                select(AgentMailOperationalEvent).where(AgentMailOperationalEvent.event_key == event_key)
-            )
-            event = result.scalars().first()
             now = _naive_utc()
-            if event is None:
+            key_matches = AgentMailOperationalEvent.event_key == event_key
+            updated = await session.execute(
+                _sa_update(AgentMailOperationalEvent).where(key_matches).values(
+                    status="active",
+                    error_type=error_type[:128],
+                    occurrences=AgentMailOperationalEvent.occurrences + 1,
+                    last_seen_ts=case(
+                        (AgentMailOperationalEvent.last_seen_ts > now, AgentMailOperationalEvent.last_seen_ts),
+                        else_=now,
+                    ),
+                    resolved_ts=None,
+                )
+            )
+            if updated.rowcount:
+                event = (await session.execute(select(AgentMailOperationalEvent).where(key_matches))).scalar_one()
+            else:
                 event = AgentMailOperationalEvent(
                     event_key=event_key,
                     event_kind=event_kind,
@@ -2597,19 +2608,15 @@ async def _record_operational_event(
                     first_seen_ts=now,
                     last_seen_ts=now,
                 )
-            else:
-                event.status = "active"
-                event.error_type = error_type[:128]
-                event.occurrences += 1
-                event.last_seen_ts = now
-                event.resolved_ts = None
-            session.add(event)
-            try:
-                await session.commit()
-                await session.refresh(event)
-                return _operational_event_dict(event)
-            except IntegrityError:
-                await session.rollback()
+                session.add(event)
+                try:
+                    await session.flush()
+                except IntegrityError:
+                    # A concurrent first report inserted the key. Count this occurrence on retry.
+                    await session.rollback()
+                    continue
+            await session.commit()
+            return _operational_event_dict(event)
     raise RuntimeError("could not persist deduplicated Agent Mail operational event")
 
 
@@ -2623,7 +2630,7 @@ async def _resolve_operational_events(
 ) -> int:
     await ensure_schema()
     async with get_session() as session:
-        stmt = select(AgentMailOperationalEvent).where(
+        stmt = _sa_update(AgentMailOperationalEvent).where(
             AgentMailOperationalEvent.event_kind == event_kind,
             AgentMailOperationalEvent.project_key == project_key,
             AgentMailOperationalEvent.status == "active",
@@ -2631,16 +2638,10 @@ async def _resolve_operational_events(
             func.lower(AgentMailOperationalEvent.target_agent) == target_agent.lower(),
             AgentMailOperationalEvent.correlation_id == correlation_id,
         )
-        events = (await session.execute(stmt)).scalars().all()
         now = _naive_utc()
-        for event in events:
-            event.status = "resolved"
-            event.resolved_ts = now
-            event.last_seen_ts = now
-            session.add(event)
-        if events:
-            await session.commit()
-        return len(events)
+        result = await session.execute(stmt.values(status="resolved", resolved_ts=now, last_seen_ts=now))
+        await session.commit()
+        return result.rowcount
 
 
 async def _set_message_notification_result(message_id: int, status: str, error: str = "") -> None:
@@ -5133,7 +5134,6 @@ async def _flush_bridge_deliveries_once(
                     "supersedes_message_id": snapshot_supersedes,
                 }
             )
-        peer_token = _bridge_outbound_peer_token(peer_host_key)
         args["peer_token"] = peer_token
 
         try:

@@ -332,6 +332,48 @@ async def test_outbound_flush_blocks_missing_peer_token(isolated_env, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_flush_uses_one_verified_peer_token_per_attempt(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    lookup = app_module._bridge_outbound_peer_token
+    reads = []
+    sent_tokens = []
+
+    def read_token(host):
+        reads.append(host)
+        return lookup(host)
+
+    async def recovering_peer(*, arguments, **kwargs):
+        sent_tokens.append(arguments["peer_token"])
+        if len(sent_tokens) == 1:
+            raise ConnectionError("peer is restarting")
+        return {"id": 731}
+
+    async with Client(server) as client:
+        await setup(client)
+        await client.call_tool("send_message", {
+            "project_key": "/home/Antigravity", "sender_name": "PurpleCanyon",
+            "to": ["RoseStone@Primus"], "subject": "Rotation", "body_md": "Retry after rotation.",
+        })
+        monkeypatch.setattr(app_module, "_bridge_outbound_peer_token", read_token)
+        monkeypatch.setattr(app_module, "_call_bridge_peer_tool", recovering_peer)
+        first = await app_module._flush_bridge_deliveries_once(limit=1)
+        assert first["retry"] == 1
+
+        replacement = "replacement-" + TOKEN
+        monkeypatch.setenv("AGENT_MAIL_BRIDGE_PEER_TOKEN_PRIMUS", replacement)
+        await client.call_tool("upsert_bridge_peer", {
+            "host_key": "Primus", "api_url": "http://127.0.0.1:18766/api/",
+            "project_key": "/home/antigravity", "auth_token": replacement, "bridge_protocol_version": 1,
+        })
+        second = await app_module._flush_bridge_deliveries_once(limit=1)
+        assert second["delivered"] == 1
+        assert first["results"][0]["bridge_id"] == second["results"][0]["bridge_id"]
+    assert reads == ["Primus", "Primus"]
+    assert sent_tokens == [TOKEN, replacement]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bad_receipt", [{}, {"id": True}, {"id": {"id": 42}}, {"id": []}, {"id": "   "}, {"id": -1}])
 async def test_unreachable_peer_retries_same_delivery_then_recovers(isolated_env, monkeypatch, bad_receipt):
     configure(monkeypatch)
@@ -814,3 +856,29 @@ async def test_direct_contact_request_keeps_identity_roster_fixed(isolated_env, 
         async with app_module.get_session() as session:
             assert (await session.execute(select(app_module.Agent.name))).scalars().all() == ["PurpleCanyon"]
             assert (await session.execute(select(app_module.AgentLink.id))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_operational_failures_keep_every_occurrence(isolated_env):
+    scope = {
+        "event_kind": "contact_welcome", "project_key": "/home/Antigravity",
+        "actor_agent": "PurpleCanyon", "target_agent": "RoseStone", "correlation_id": "welcome",
+    }
+
+    async def record():
+        return await app_module._record_operational_event(
+            **scope, code="WELCOME_MESSAGE_FAILED", error_type="ConnectionError",
+        )
+
+    first_reports = await asyncio.gather(*(record() for _ in range(4)))
+    resolutions = await asyncio.gather(*(app_module._resolve_operational_events(**scope) for _ in range(4)))
+    assert sorted(resolutions) == [0, 0, 0, 1]
+    next_reports = await asyncio.gather(*(record() for _ in range(12)))
+    reports = first_reports + next_reports
+    event_id = reports[0]["id"]
+    assert {r["id"] for r in reports} == {event_id}
+    async with app_module.get_session() as session:
+        event = await session.get(app_module.AgentMailOperationalEvent, event_id)
+        assert event.occurrences == len(reports)
+        assert event.status == "active"
+        assert event.resolved_ts is None
