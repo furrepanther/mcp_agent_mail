@@ -43,7 +43,7 @@ def test_cli_serve_http_uses_settings(isolated_env, monkeypatch):
     runner = CliRunner()
     call_args: dict[str, Any] = {}
 
-    def fake_uvicorn_run(app, host, port, log_level="info"):
+    def fake_uvicorn_run(app, host, port, log_level="info", **kwargs):
         call_args["app"] = app
         call_args["host"] = host
         call_args["port"] = port

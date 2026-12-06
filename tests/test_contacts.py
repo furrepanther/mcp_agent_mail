@@ -59,18 +59,23 @@ async def test_contacts_only_requires_approval_then_allows(isolated_env):
             {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"},
         )
 
-        first = await client.call_tool(
-            "send_message",
-            {
-                "project_key": "Backend",
-                "sender_name": "GreenCastle",
-                "to": ["BlueLake"],
-                "subject": "Ping",
-                "body_md": "x",
-            },
-        )
-        deliveries_first = first.data.get("deliveries") or []
-        assert deliveries_first and deliveries_first[0]["payload"]["subject"] == "Ping"
+        with pytest.raises(ToolError, match="Contact approval required"):
+            await client.call_tool(
+                "send_message",
+                {
+                    "project_key": "Backend",
+                    "sender_name": "GreenCastle",
+                    "to": ["BlueLake"],
+                    "subject": "Ping",
+                    "body_md": "x",
+                },
+            )
+        await client.call_tool("request_contact", {
+            "project_key": "Backend", "from_agent": "GreenCastle", "to_agent": "BlueLake",
+        })
+        await client.call_tool("respond_contact", {
+            "project_key": "Backend", "to_agent": "BlueLake", "from_agent": "GreenCastle", "accept": True,
+        })
 
         ok = await client.call_tool(
             "send_message",

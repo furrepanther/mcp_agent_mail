@@ -610,3 +610,96 @@ async def test_flush_revalidates_queued_route(isolated_env, monkeypatch, field, 
             assert row.status == "blocked"
             assert expected_error in row.last_error
             assert getattr(row, field) == value
+
+
+@pytest.mark.asyncio
+async def test_approved_contact_cannot_clear_failed_welcome(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    project = "/home/Antigravity"
+    async with Client(server) as registrar:
+        requester = await setup(registrar)
+        target = await registrar.call_tool(
+            "register_agent",
+            {"project_key": project, "program": "workx", "model": "local-test", "name": "RoseStone"},
+        )
+    policy = {
+        "project_key": project, "agent_name": "RoseStone",
+        "registration_token": target.data["registration_token"],
+    }
+    args = {
+        "project_key": project, "requester": "PurpleCanyon", "target": "RoseStone",
+        "auto_accept": True, "requester_registration_token": requester,
+        "target_registration_token": target.data["registration_token"],
+    }
+    welcome = {"welcome_subject": "Welcome", "welcome_body": "Contact is ready."}
+    events_query = {"project_key": project, "event_kind": "contact_welcome", "status": "active"}
+    async with Client(server) as client:
+        await client.call_tool("set_contact_policy", {**policy, "policy": "block_all"})
+        failed = (await client.call_tool("macro_contact_handshake", {**args, **welcome})).data
+        assert failed["contact_status"] == "approved"
+        assert failed["status"] == "partial_failure"
+        assert failed["welcome_message"] is None
+        event = failed["alerts"][0]
+        assert event["code"] == "WELCOME_MESSAGE_FAILED" and event["status"] == "active"
+
+        await client.call_tool("macro_contact_handshake", args)
+        await client.call_tool("set_contact_policy", {**policy, "policy": "open"})
+        other = await client.call_tool("macro_contact_handshake", {**args, **welcome, "thread_id": "other"})
+        assert other.data["status"] == "approved", other.data
+        active = tool_rows(await client.call_tool("list_agent_mail_operational_events", events_query))
+        assert [row["id"] for row in active] == [event["id"]]
+
+        recovered = (await client.call_tool("macro_contact_handshake", {**args, **welcome})).data
+        assert recovered["status"] == "approved", recovered
+        assert recovered["alerts"] == []
+        assert recovered["welcome_message"]["deliveries"][0]["payload"]["id"] > 0
+        assert tool_rows(await client.call_tool("list_agent_mail_operational_events", events_query)) == []
+        resolved = tool_rows(await client.call_tool(
+            "list_agent_mail_operational_events", {**events_query, "status": "resolved"},
+        ))
+        assert [row["id"] for row in resolved] == [event["id"]]
+
+
+@pytest.mark.asyncio
+async def test_real_signal_write_failure_keeps_mail_and_allows_immediate_recovery(isolated_env, monkeypatch, tmp_path):
+    configure(monkeypatch)
+    signals = tmp_path / "signals"
+    signals.write_text("not a directory")
+    monkeypatch.setenv("NOTIFICATIONS_ENABLED", "true")
+    monkeypatch.setenv("NOTIFICATIONS_SIGNALS_DIR", str(signals))
+    monkeypatch.setenv("NOTIFICATIONS_DEBOUNCE_MS", "60000")
+    project = "/home/Antigravity"
+    async with Client(build_mcp_server()) as client:
+        token = await setup(client)
+        bridge = (await client.call_tool("bridge_receive_message", receive_args())).data
+        assert bridge["notification_state"] == "failed"
+        assert bridge["alerts"][0]["code"] == "BRIDGE_NOTIFICATION_NOT_CONFIRMED"
+        await client.call_tool("set_contact_policy", {
+            "project_key": project, "agent_name": "PurpleCanyon", "policy": "open", "registration_token": token,
+        })
+        send = {
+            "project_key": project, "sender_name": "PurpleCanyon", "sender_token": token,
+            "to": ["PurpleCanyon"], "subject": "Local signal check", "body_md": "Durable test mail",
+        }
+        local = (await client.call_tool("send_message", send)).data["deliveries"][0]["payload"]
+        assert local["notification_state"] == "failed"
+        assert local["alerts"][0]["code"] == "NOTIFICATION_NOT_CONFIRMED"
+        failures = tool_rows(await client.call_tool("list_agent_mail_operational_events", {
+            "project_key": project, "event_kind": "notification", "status": "active",
+        }))
+        assert {row["message_id"] for row in failures} == {bridge["id"], local["id"]}
+        async with app_module.get_session() as session:
+            for message_id in (bridge["id"], local["id"]):
+                stored = await session.get(app_module.Message, message_id)
+                assert stored.notification_state == "failed" and stored.body_md
+
+        signals.unlink()
+        delivered = (await client.call_tool("send_message", send)).data["deliveries"][0]["payload"]
+        assert delivered["notification_state"] == "delivered"
+        [signal] = list(signals.rglob("PurpleCanyon.signal"))
+        coalesced = (await client.call_tool("send_message", send)).data["deliveries"][0]["payload"]
+        assert coalesced["notification_state"] == "coalesced"
+        signal.unlink()
+        fresh = (await client.call_tool("send_message", send)).data["deliveries"][0]["payload"]
+        assert fresh["notification_state"] == "delivered" and signal.is_file()

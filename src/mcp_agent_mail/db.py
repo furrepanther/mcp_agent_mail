@@ -882,8 +882,8 @@ def _setup_fts(connection: Any) -> None:
         "ALTER TABLE agent_mail_bridge_deliveries ADD COLUMN message_revision INTEGER NOT NULL DEFAULT 0",
         "ALTER TABLE agent_mail_bridge_deliveries ADD COLUMN supersedes_message_id VARCHAR(128) DEFAULT NULL",
         "ALTER TABLE agent_mail_peers ADD COLUMN bridge_protocol_version INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE messages ADD COLUMN notification_state VARCHAR(24) DEFAULT 'not_requested'",
-        "ALTER TABLE messages ADD COLUMN notification_error VARCHAR(1024) DEFAULT ''",
+        "ALTER TABLE messages ADD COLUMN notification_state VARCHAR(24) NOT NULL DEFAULT 'not_requested'",
+        "ALTER TABLE messages ADD COLUMN notification_error VARCHAR(1024) NOT NULL DEFAULT ''",
     ]:
         _apply_add_column_migration(connection, migration_sql)
 

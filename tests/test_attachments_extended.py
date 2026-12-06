@@ -14,6 +14,7 @@ from mcp_agent_mail.config import get_settings
 
 @pytest.mark.asyncio
 async def test_attachments_keep_originals_and_manifest(isolated_env, monkeypatch):
+    monkeypatch.setenv("ALLOW_ABSOLUTE_ATTACHMENT_PATHS", "true")
     monkeypatch.setenv("KEEP_ORIGINAL_IMAGES", "true")
     with contextlib.suppress(Exception):
         _config.clear_settings_cache()
@@ -53,6 +54,7 @@ async def test_attachments_keep_originals_and_manifest(isolated_env, monkeypatch
 @pytest.mark.asyncio
 async def test_attachment_inline_vs_file_threshold(isolated_env, monkeypatch):
     # Large threshold -> inline
+    monkeypatch.setenv("ALLOW_ABSOLUTE_ATTACHMENT_PATHS", "true")
     monkeypatch.setenv("INLINE_IMAGE_MAX_BYTES", "1048576")
     with contextlib.suppress(Exception):
         _config.clear_settings_cache()

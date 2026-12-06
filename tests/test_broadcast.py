@@ -70,6 +70,10 @@ async def _setup_project_with_agents(client, project_key: str, count: int) -> li
             },
         )
         data = _get_data(result)
+        # These recipients explicitly opt in to the fixture's project-wide notices.
+        await client.call_tool("set_contact_policy", {
+            "project_key": project_key, "agent_name": data["name"], "policy": "open",
+        })
         names.append(data["name"])
     return names
 
@@ -416,6 +420,7 @@ async def test_fetch_topic_tool(isolated_env):
             "fetch_topic",
             {
                 "project_key": "/test/fetch-topic",
+                "agent_name": names[2],
                 "topic_name": "standup",
             },
         )

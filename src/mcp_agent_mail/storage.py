@@ -3294,20 +3294,15 @@ async def emit_notification_signal(
     if not settings.notifications.enabled:
         return False
 
-    # Debounce check: skip if we signaled this agent recently
-    debounce_key = (project_slug, agent_name)
-    debounce_ms = settings.notifications.debounce_ms
-    now_ms = time.time() * 1000
-
-    last_signal = _SIGNAL_DEBOUNCE.get(debounce_key, 0)
-    if now_ms - last_signal < debounce_ms:
-        return False  # Too soon, skip
-
-    _SIGNAL_DEBOUNCE[debounce_key] = now_ms
-
     # Build signal file path
     signals_dir = Path(settings.notifications.signals_dir).expanduser().resolve()
     signal_path = signals_dir / "projects" / project_slug / "agents" / f"{agent_name}.signal"
+
+    debounce_key = (project_slug, agent_name)
+    last_signal = _SIGNAL_DEBOUNCE.get(debounce_key)
+    if last_signal is not None and time.monotonic() * 1000 - last_signal < settings.notifications.debounce_ms:
+        if signal_path.is_file():
+            return False
 
     # Prepare signal content
     signal_data: dict[str, Any] = {
@@ -3329,12 +3324,10 @@ async def emit_notification_signal(
         signal_path.parent.mkdir(parents=True, exist_ok=True)
         signal_path.write_text(json.dumps(signal_data, indent=2), encoding="utf-8")
 
-    try:
-        await _to_thread(_write_signal)
-        return True
-    except Exception:
-        # Signal emission is best-effort; don't fail message delivery
-        return False
+    # Record only successful writes. The caller persists I/O failures against the durable message ID.
+    await _to_thread(_write_signal)
+    _SIGNAL_DEBOUNCE[debounce_key] = time.monotonic() * 1000
+    return True
 
 
 async def clear_notification_signal(

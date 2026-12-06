@@ -50,6 +50,23 @@ async def test_contact_blocked_and_contacts_only(isolated_env, monkeypatch):
             "set_contact_policy",
             {"project_key": "Backend", "agent_name": "BlueLake", "policy": "contacts_only"},
         )
+        with pytest.raises(ToolError, match="Contact approval required"):
+            await client.call_tool(
+                "send_message",
+                {
+                    "project_key": "Backend",
+                    "sender_name": "GreenCastle",
+                    "to": ["BlueLake"],
+                    "subject": "Hi",
+                    "body_md": "ping",
+                },
+            )
+        await client.call_tool("request_contact", {
+            "project_key": "Backend", "from_agent": "GreenCastle", "to_agent": "BlueLake",
+        })
+        await client.call_tool("respond_contact", {
+            "project_key": "Backend", "to_agent": "BlueLake", "from_agent": "GreenCastle", "accept": True,
+        })
         r2 = await client.call_tool(
             "send_message",
             {
@@ -208,7 +225,7 @@ async def test_macro_contact_handshake_welcome(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_macro_contact_handshake_registers_missing_target(isolated_env):
+async def test_macro_contact_handshake_rejects_registering_missing_target(isolated_env):
     backend = "/data/projects/backend"
     frontend = "/data/projects/frontend"
     server = build_mcp_server()
@@ -220,26 +237,27 @@ async def test_macro_contact_handshake_registers_missing_target(isolated_env):
             {"project_key": backend, "program": "codex", "model": "gpt-5", "name": "BlueLake"},
         )
 
-        await client.call_tool(
-            "macro_contact_handshake",
-            {
-                "project_key": backend,
-                "requester": "BlueLake",
-                "target": "RedDog",
-                "to_project": frontend,
-                "register_if_missing": True,
-                "program": "codex-cli",
-                "model": "gpt-5",
-                "task_description": "auto-created via handshake",
-                "auto_accept": True,
-            },
-        )
+        with pytest.raises(ToolError, match="cannot create or guess"):
+            await client.call_tool(
+                "macro_contact_handshake",
+                {
+                    "project_key": backend,
+                    "requester": "BlueLake",
+                    "target": "RedDog",
+                    "to_project": frontend,
+                    "register_if_missing": True,
+                    "program": "codex-cli",
+                    "model": "gpt-5",
+                    "task_description": "auto-created via handshake",
+                    "auto_accept": True,
+                },
+            )
 
         agents_blocks = await client.read_resource(f"resource://agents/{slugify(frontend)}")
         raw = agents_blocks[0].text if agents_blocks else "{}"
         data = json.loads(raw)
         names = {agent.get("name") for agent in data.get("agents", [])}
-        assert "RedDog" in names
+        assert "RedDog" not in names
 
 
 @pytest.mark.asyncio

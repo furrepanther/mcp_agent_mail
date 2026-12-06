@@ -121,11 +121,11 @@ class Message(SQLModel, table=True):
     # Version 0 deliberately denotes pre-attestation history. New messages use
     # version 1 and retain an exact UTF-8 body digest plus append-only lineage.
     body_sha256: Optional[str] = Field(default=None, max_length=64)
-    attestation_version: int = Field(default=0)
-    revision: int = Field(default=0)
+    attestation_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    revision: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     supersedes_message_id: Optional[str] = Field(default=None, max_length=128)
-    notification_state: str = Field(default="not_requested", max_length=24)
-    notification_error: str = Field(default="", max_length=1024)
+    notification_state: str = Field(default="not_requested", max_length=24, sa_column_kwargs={"server_default": "not_requested"})
+    notification_error: str = Field(default="", max_length=1024, sa_column_kwargs={"server_default": ""})
     attachments: list[dict[str, Any]] = Field(
         default_factory=list,
         sa_column=Column(JSON, nullable=False, server_default="[]"),
@@ -150,7 +150,7 @@ class AgentMailPeer(SQLModel, table=True):
     enabled: bool = Field(default=True)
     # 0 is the pre-attestation bridge schema.  Attested deliveries are sent
     # only after an operator records a peer that understands protocol v1.
-    bridge_protocol_version: int = Field(default=0)
+    bridge_protocol_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     last_health: Optional[str] = Field(default=None, max_length=32)
     created_ts: datetime = Field(default_factory=_utcnow_naive)
     updated_ts: datetime = Field(default_factory=_utcnow_naive)
@@ -204,8 +204,8 @@ class AgentMailBridgeDelivery(SQLModel, table=True):
     # Snapshot the source message attestation when the delivery is queued so a
     # later source mutation cannot silently change what crosses the bridge.
     body_sha256: Optional[str] = Field(default=None, max_length=64)
-    attestation_version: int = Field(default=0)
-    message_revision: int = Field(default=0)
+    attestation_version: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
+    message_revision: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     supersedes_message_id: Optional[str] = Field(default=None, max_length=128)
     remote_message_id: Optional[str] = Field(default=None, max_length=128)
     status: str = Field(default="queued", max_length=32)

@@ -2617,9 +2617,9 @@ async def _resolve_operational_events(
     *,
     event_kind: str,
     project_key: str,
-    actor_agent: str = "",
-    target_agent: str = "",
-    correlation_id: str = "",
+    actor_agent: str,
+    target_agent: str,
+    correlation_id: str,
 ) -> int:
     await ensure_schema()
     async with get_session() as session:
@@ -2627,13 +2627,10 @@ async def _resolve_operational_events(
             AgentMailOperationalEvent.event_kind == event_kind,
             AgentMailOperationalEvent.project_key == project_key,
             AgentMailOperationalEvent.status == "active",
+            func.lower(AgentMailOperationalEvent.actor_agent) == actor_agent.lower(),
+            func.lower(AgentMailOperationalEvent.target_agent) == target_agent.lower(),
+            AgentMailOperationalEvent.correlation_id == correlation_id,
         )
-        if actor_agent:
-            stmt = stmt.where(func.lower(AgentMailOperationalEvent.actor_agent) == actor_agent.lower())
-        if target_agent:
-            stmt = stmt.where(func.lower(AgentMailOperationalEvent.target_agent) == target_agent.lower())
-        if correlation_id:
-            stmt = stmt.where(AgentMailOperationalEvent.correlation_id == correlation_id)
         events = (await session.execute(stmt)).scalars().all()
         now = _naive_utc()
         for event in events:
@@ -2656,6 +2653,79 @@ async def _set_message_notification_result(message_id: int, status: str, error: 
         message.notification_error = error[:1024]
         session.add(message)
         await session.commit()
+
+
+async def _notify_message_recipients(
+    settings: Settings,
+    project: Project,
+    actor: str,
+    recipients: Sequence[Agent],
+    message: Message,
+    metadata: dict[str, Any],
+    alert_code: str,
+) -> dict[str, Any]:
+    """Record signal outcomes separately from durable mail delivery."""
+    if not settings.notifications.enabled or not recipients:
+        return {"notification_state": message.notification_state, "notification_error": "", "notification_failures": []}
+    assert message.id is not None
+    coalesced = False
+    notification_failures: list[dict[str, str]] = []
+    for agent in recipients:
+        try:
+            emitted = await emit_notification_signal(settings, project.slug, agent.name, metadata)
+            if not emitted:
+                coalesced = True
+        except Exception as exc:
+            error_type = type(exc).__name__
+            try:
+                event = await _record_operational_event(
+                    event_kind="notification",
+                    project_key=project.human_key,
+                    actor_agent=actor,
+                    target_agent=agent.name,
+                    correlation_id=str(message.id),
+                    message_id=message.id,
+                    code="NOTIFICATION_DELIVERY_FAILED",
+                    error_type=error_type,
+                )
+                event_id = str(event["id"] or "")
+            except Exception:
+                logger.exception(
+                    "agent_mail.notification_failure_audit_failed",
+                    extra={"message_id": message.id, "recipient": agent.name},
+                )
+                event_id = ""
+            notification_failures.append(
+                {"recipient": agent.name, "error_type": error_type, "event_id": event_id}
+            )
+    notification_state = "failed" if notification_failures else ("coalesced" if coalesced else "delivered")
+    notification_error = ",".join(
+        f"{item['recipient']}:{item['error_type']}" for item in notification_failures
+    )[:1024]
+    try:
+        await _set_message_notification_result(message.id, notification_state, notification_error)
+        message.notification_state = notification_state
+        message.notification_error = notification_error
+    except Exception:
+        logger.exception("agent_mail.notification_status_persist_failed", extra={"message_id": message.id})
+        notification_failures.append(
+            {"recipient": "*", "error_type": "status_persist_failed", "event_id": ""}
+        )
+        message.notification_state = "status_persist_failed"
+        message.notification_error = "notification result could not be persisted"
+    result = {
+        "notification_state": message.notification_state,
+        "notification_error": message.notification_error,
+        "notification_failures": notification_failures,
+    }
+    if notification_failures:
+        result["alerts"] = [{
+            "severity": "error",
+            "code": alert_code,
+            "message": "Mail is stored. Check the recipient notification failure before retrying.",
+            "failures": notification_failures,
+        }]
+    return result
 
 
 def _parse_mcp_tool_payload(raw_text: str) -> Any:
@@ -6562,6 +6632,10 @@ def build_mcp_server() -> FastMCP:
                 attachments_meta,
                 topic=topic,
                 supersedes_message_id=supersedes_message_id,
+                notification_state=(
+                    "disabled" if not settings.notifications.enabled
+                    else "pending" if to_agents or cc_agents else "not_requested"
+                ),
             )
             frontmatter = _message_frontmatter(
                 message,
@@ -6619,23 +6693,12 @@ def build_mcp_server() -> FastMCP:
                 commit_panel_text,
             )
 
-            # Emit notification signals for recipients (if enabled)
-            if settings.notifications.enabled:
-                message_meta = {
-                    "id": message.id,
-                    "from": sender.name,
-                    "subject": subject,
-                    "importance": importance,
-                }
-                # Signal to/cc recipients (not bcc - blind copies shouldn't trigger visible signals)
-                for agent in to_agents + cc_agents:
-                    with suppress(Exception):
-                        await emit_notification_signal(
-                            settings,
-                            project.slug,
-                            agent.name,
-                            message_meta,
-                        )
+            # Blind copies must never produce a publicly visible signal.
+            payload.update(await _notify_message_recipients(
+                settings, project, sender.name, to_agents + cc_agents, message,
+                {"id": message.id, "from": sender.name, "subject": subject, "importance": importance},
+                "NOTIFICATION_NOT_CONFIRMED",
+            ))
 
             _schedule_memory_fabric_mail_mirror(
                 settings,
@@ -8134,7 +8197,7 @@ def build_mcp_server() -> FastMCP:
         remote_bridge_recipients.extend(remote_to)
         remote_bridge_recipients.extend(remote_cc)
         remote_bridge_recipients.extend(remote_bcc)
-        if not to and not cc and not bcc and not remote_bridge_recipients:
+        if not broadcast and not to and not cc and not bcc and not remote_bridge_recipients:
             raise ToolExecutionError(
                 "RECIPIENT_NOT_FOUND",
                 "At least one local or remote recipient must be specified.",
@@ -9238,71 +9301,12 @@ def build_mcp_server() -> FastMCP:
                 "bcc": [],
             }
         )
-        if settings.notifications.enabled:
-            message_meta = {
-                "id": message.id,
-                "from": f"{source_agent}@{source_host}",
-                "subject": subject,
-                "importance": importance,
-                "source_host": source_host,
-            }
-            notification_failures: list[dict[str, str]] = []
-            for agent in recipient_map.values():
-                try:
-                    await emit_notification_signal(settings, project.slug, agent.name, message_meta)
-                except Exception as exc:
-                    error_type = type(exc).__name__
-                    try:
-                        event = await _record_operational_event(
-                            event_kind="notification",
-                            project_key=project.human_key,
-                            actor_agent=bridge_agent.name,
-                            target_agent=agent.name,
-                            correlation_id=str(message.id),
-                            message_id=message.id,
-                            code="NOTIFICATION_DELIVERY_FAILED",
-                            error_type=error_type,
-                        )
-                        event_id = str(event["id"] or "")
-                    except Exception:
-                        logger.exception(
-                            "bridge.notification_failure_audit_failed",
-                            extra={"message_id": message.id, "recipient": agent.name},
-                        )
-                        event_id = ""
-                    notification_failures.append(
-                        {"recipient": agent.name, "error_type": error_type, "event_id": event_id}
-                    )
-            notification_state = "failed" if notification_failures else "delivered"
-            notification_error = ",".join(
-                f"{item['recipient']}:{item['error_type']}" for item in notification_failures
-            )[:1024]
-            try:
-                await _set_message_notification_result(message.id, notification_state, notification_error)
-                message.notification_state = notification_state
-                message.notification_error = notification_error
-            except Exception:
-                logger.exception("bridge.notification_status_persist_failed", extra={"message_id": message.id})
-                notification_failures.append(
-                    {"recipient": "*", "error_type": "status_persist_failed", "event_id": ""}
-                )
-                message.notification_state = "status_persist_failed"
-                message.notification_error = "notification result could not be persisted"
-        else:
-            notification_failures = []
-            message.notification_state = "disabled"
-        payload["notification_state"] = message.notification_state
-        payload["notification_error"] = message.notification_error
-        payload["notification_failures"] = notification_failures
-        if notification_failures:
-            payload["alerts"] = [
-                {
-                    "severity": "error",
-                    "code": "BRIDGE_NOTIFICATION_NOT_CONFIRMED",
-                    "message": "The message is durable, but local notification delivery is not confirmed.",
-                    "failures": notification_failures,
-                }
-            ]
+        payload.update(await _notify_message_recipients(
+            settings, project, bridge_agent.name, list(recipient_map.values()), message,
+            {"id": message.id, "from": payload["from"], "subject": subject, "importance": importance,
+             "source_host": source_host},
+            "BRIDGE_NOTIFICATION_NOT_CONFIRMED",
+        ))
         _schedule_memory_fabric_mail_mirror(
             settings,
             project,
@@ -9976,11 +9980,12 @@ def build_mcp_server() -> FastMCP:
                 await s.commit()
                 should_notify = False
 
+        intro_alerts = []
         if should_notify:
             # Send an intro message with ack_required.
             subject = f"Contact request from {a.name}"
             body = reason or f"{a.name} requests permission to contact {b.name}."
-            await _deliver_message(
+            intro = await _deliver_message(
                 ctx,
                 "request_contact",
                 target_project,
@@ -9996,7 +10001,10 @@ def build_mcp_server() -> FastMCP:
                 ack_required=True,
                 thread_id=None,
             )
-        return {"from": a.name, "from_project": project.human_key, "to": b.name, "to_project": target_project.human_key, "status": "pending", "expires_ts": _iso(exp)}
+            if intro.get("error"):
+                raise ToolExecutionError("CONTACT_INTRO_FAILED", "Contact is pending. Its introduction was not stored.", data=intro)
+            intro_alerts = intro.get("alerts", [])
+        return {"alerts": intro_alerts, "from": a.name, "from_project": project.human_key, "to": b.name, "to_project": target_project.human_key, "status": "pending", "expires_ts": _iso(exp)}
 
     @mcp.tool(name="respond_contact")
     @_instrument_tool(
@@ -10315,7 +10323,7 @@ def build_mcp_server() -> FastMCP:
         format: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         """
-        Fetch all messages in a project with a given topic tag, regardless of recipient.
+        Fetch messages with the given topic visible to the authenticated sender or recipient.
 
         Parameters
         ----------
@@ -10896,6 +10904,16 @@ def build_mcp_server() -> FastMCP:
                 recoverable=False,
             )
 
+        if bool(welcome_subject) != bool(welcome_body) or (
+            welcome_subject and target_project_key and target_project_key != project.human_key
+        ):
+            await record_handshake_failure("INVALID_WELCOME_ARGUMENT", "InvalidWelcomeArgument")
+            raise ToolExecutionError(
+                "INVALID_WELCOME_ARGUMENT",
+                "A welcome message requires both subject and body and a target in the same project.",
+                recoverable=True,
+            )
+
         # Fast path: for same-project auto-accept handshakes (used heavily by send_message),
         # approve the AgentLink directly without generating extra "intro" messages.
         if auto_accept and not target_project_key and not (welcome_subject and welcome_body):
@@ -11068,7 +11086,19 @@ def build_mcp_server() -> FastMCP:
             response_result = cast(dict[str, Any], respond_tool_result.structured_content or {})
 
         welcome_result = None
-        if welcome_subject and welcome_body and not target_project_key:
+        welcome_alert = None
+        if welcome_subject and welcome_body:
+            # Each requested welcome has its own recovery evidence, even in an unthreaded handshake.
+            welcome_key = hashlib.sha256(
+                json.dumps([thread_id or "", welcome_subject, welcome_body]).encode("utf-8")
+            ).hexdigest()
+            welcome_scope = {
+                "event_kind": "contact_welcome",
+                "project_key": project.human_key,
+                "actor_agent": real_requester,
+                "target_agent": real_target,
+                "correlation_id": welcome_key,
+            }
             try:
                 send_tool = cast(FunctionTool, cast(Any, send_message))
                 send_tool_result = await send_tool.run(
@@ -11084,12 +11114,22 @@ def build_mcp_server() -> FastMCP:
                         "format": "json",
                     }
                 )
-                welcome_result = cast(dict[str, Any], send_tool_result.structured_content or {})
-            except ToolExecutionError as exc:
-                await record_handshake_failure(
-                    getattr(exc, "error_type", "WELCOME_MESSAGE_FAILED"), type(exc).__name__
+                receipt = send_tool_result.structured_content or {}
+                deliveries = receipt.get("deliveries", [])
+                if len(deliveries) != 1 or not isinstance(deliveries[0], dict):
+                    raise ValueError("Missing welcome delivery receipt")
+                payload = deliveries[0].get("payload") or {}
+                if not isinstance(payload.get("id"), int) or real_target.casefold() not in {
+                    recipient.casefold() for recipient in payload.get("to", [])
+                }:
+                    raise ValueError("Welcome receipt lacks message ID or intended recipient")
+                welcome_result = receipt
+            except Exception as exc:
+                welcome_alert = await _record_operational_event(
+                    **welcome_scope, code="WELCOME_MESSAGE_FAILED", error_type=type(exc).__name__
                 )
-                await ctx.debug(f"macro_contact_handshake failed to send welcome: {exc}")
+            else:
+                await _resolve_operational_events(**welcome_scope)
 
         approved = bool(
             response_result
@@ -11099,13 +11139,20 @@ def build_mcp_server() -> FastMCP:
         if approved:
             await _resolve_operational_events(
                 event_kind="contact_handshake",
-            project_key=project.human_key,
+                project_key=project.human_key,
                 actor_agent=real_requester,
                 target_agent=real_target,
                 correlation_id=thread_id or "",
             )
+        alerts = list(request_result.get("alerts", []))
+        if welcome_alert:
+            alerts.append(welcome_alert)
+        elif welcome_result:
+            alerts.extend(welcome_result["deliveries"][0]["payload"].get("alerts", []))
         return {
-            "status": handshake_status,
+            "status": "partial_failure" if alerts else handshake_status,
+            "contact_status": handshake_status,
+            "alerts": alerts,
             "request": request_result,
             "response": response_result,
             "welcome_message": welcome_result,
