@@ -4,14 +4,12 @@ import datetime as _dt
 
 import pytest
 from fastmcp import Client
-from sqlalchemy import text
 
 from mcp_agent_mail.app import build_mcp_server
-from mcp_agent_mail.db import get_session
 
 
 @pytest.mark.asyncio
-async def test_views_ack_required_and_ack_overdue_resources(isolated_env):
+async def test_views_ack_required_and_ack_overdue_resources(isolated_env, monkeypatch):
     server = build_mcp_server()
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/backend"})
@@ -50,14 +48,18 @@ async def test_views_ack_required_and_ack_overdue_resources(isolated_env):
         blocks = await client.read_resource("resource://views/ack-required/RedStone?project=Backend&limit=10")
         assert blocks and "NeedsAck" in (blocks[0].text or "")
 
-        # Backdate created_ts in DB to ensure it's older than 1 minute
-        backdate = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(minutes=5)
-        async with get_session() as session:
-            await session.execute(text("UPDATE messages SET created_ts = :ts WHERE id = :mid"), {"ts": backdate, "mid": mid})
-            await session.commit()
+        overdue_uri = "resource://views/ack-overdue/RedStone?project=Backend&ttl_minutes=1&limit=10"
+        fresh = await client.read_resource(overdue_uri)
+        assert "NeedsAck" not in fresh[0].text
 
-        # ack-overdue with ttl_minutes=1 should include it
-        blocks2 = await client.read_resource("resource://views/ack-overdue/RedStone?project=Backend&ttl_minutes=1&limit=10")
+        class FiveMinutesLater(_dt.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return super().now(tz) + _dt.timedelta(minutes=5)
+
+        with monkeypatch.context() as clock:
+            clock.setattr("mcp_agent_mail.app.datetime", FiveMinutesLater)
+            blocks2 = await client.read_resource(overdue_uri)
         assert blocks2 and "NeedsAck" in (blocks2[0].text or "")
 
         # After acknowledgement, it should disappear from ack-required
