@@ -4893,7 +4893,7 @@ async def _flush_bridge_deliveries_once(
                 results.append({**_bridge_delivery_dict(current), "transport_state": "blocked"})
                 processed += 1
                 continue
-            remote_project_key = current.dest_project_key.strip() or peer.project_key.strip()
+            remote_project_key = (current.dest_project_key or "").strip()
             peer_token = _bridge_outbound_peer_token(peer.host_key)
             try:
                 contract = configured_contract()
@@ -4901,9 +4901,12 @@ async def _flush_bridge_deliveries_once(
                 validate_peer_host(peer.host_key, contract)
                 validate_peer_project(peer.project_key, contract)
                 validate_peer_project(remote_project_key, contract)
+                validate_local_project(current.source_project_key, contract)
+                validate_message_agent(current.dest_agent, role="recipient")
                 _validate_bridge_api_url(peer.api_url)
-            except (BridgeIdentityError, ToolExecutionError):
-                blocked_error = "bridge peer identity, project, or loopback endpoint violates the canonical contract"
+            except (BridgeIdentityError, ToolExecutionError) as exc:
+                code = exc.code if isinstance(exc, BridgeIdentityError) else exc.error_type
+                blocked_error = f"{code}: bridge peer identity, project, or endpoint violates the canonical contract"
                 if current.status == "blocked" and current.last_error == blocked_error:
                     continue
                 current.status = "blocked"

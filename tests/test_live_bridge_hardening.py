@@ -530,3 +530,43 @@ async def test_watchdog_share_skips_both_memory_mirror_entrypoints(monkeypatch):
     assert not app_module._is_machine_coordination_notice(
         {"subject": "Repair request"}, "ag-share-id: 43\nagent-mail-control: executable=true"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("field", "value", "expected_error"),
+    [
+        ("dest_project_key", " ", "BRIDGE_PEER_PROJECT_REQUIRED"),
+        ("source_project_key", "", "BRIDGE_LOCAL_PROJECT_REQUIRED"),
+        ("dest_agent", "SwiftCat", "BRIDGE_RETIRED_IDENTITY"),
+    ],
+)
+async def test_flush_revalidates_queued_route(isolated_env, monkeypatch, field, value, expected_error):
+    configure(monkeypatch)
+    calls = []
+
+    async def peer(**kwargs):
+        calls.append(kwargs)
+        return {"id": 512}
+
+    monkeypatch.setattr(app_module, "_call_bridge_peer_tool", peer)
+    async with Client(build_mcp_server()) as client:
+        await setup(client)
+        sent = await client.call_tool(
+            "send_message",
+            {"project_key": "/home/Antigravity", "sender_name": "PurpleCanyon",
+             "to": ["RoseStone@Primus"], "subject": "Queue validation", "body_md": "Check stored route."},
+        )
+        row_id = sent.data["bridge_deliveries"][0]["id"]
+        async with app_module.get_session() as session:
+            row = await session.get(app_module.AgentMailBridgeDelivery, row_id)
+            setattr(row, field, value)
+            await session.commit()
+        summary = await app_module._flush_bridge_deliveries_once(limit=1)
+        assert summary["blocked"] == 1
+        assert calls == []
+        async with app_module.get_session() as session:
+            row = await session.get(app_module.AgentMailBridgeDelivery, row_id)
+            assert row.status == "blocked"
+            assert expected_error in row.last_error
+            assert getattr(row, field) == value
