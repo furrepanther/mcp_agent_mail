@@ -3311,7 +3311,7 @@ async def _get_project_by_identifier(identifier: str) -> Project:
 
     raw_identifier = identifier.strip()
     canonical_identifier = raw_identifier
-    # Resolve absolute paths to canonical form so symlink aliases map to one project.
+    # Keep resolved-path lookup for legacy aliases. An explicitly registered lexical path wins.
     try:
         candidate = Path(raw_identifier).expanduser()
         if candidate.is_absolute():
@@ -3347,6 +3347,7 @@ async def _get_project_by_identifier(identifier: str) -> Project:
                 },
             )
 
+    lexical_key = os.path.normpath(raw_identifier)
     slug = slugify(canonical_identifier)
     async with get_session() as session:
         result = await session.execute(
@@ -3354,9 +3355,9 @@ async def _get_project_by_identifier(identifier: str) -> Project:
                 or_(
                     Project.slug == slug,
                     Project.human_key == canonical_identifier,
-                    Project.human_key == raw_identifier,
+                    Project.human_key == lexical_key,
                 )
-            )
+            ).order_by(case((Project.human_key == lexical_key, 0), else_=1), Project.id).limit(1)
         )
         project = result.scalars().first()
         if project:

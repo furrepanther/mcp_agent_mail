@@ -163,53 +163,24 @@ async def test_project_slug_generated_from_human_key(isolated_env):
 
 
 @pytest.mark.asyncio
-async def test_ensure_project_resolves_symlinks(isolated_env, tmp_path):
-    """ensure_project resolves symlinks to canonical paths.
-
-    This ensures that /dp/ntm and /data/projects/ntm resolve to the same
-    project when /dp is a symlink to /data/projects.
-    """
-
-    # Create a real directory and a symlink to it
-    real_dir = tmp_path / "real_project"
-    real_dir.mkdir()
-    symlink_dir = tmp_path / "symlink_project"
-    symlink_dir.symlink_to(real_dir)
-
-    real_path = str(real_dir.resolve())
-    symlink_path = str(symlink_dir)
-
+async def test_registered_symlink_project_keeps_its_own_mailbox(isolated_env, tmp_path):
+    real = tmp_path / "real_project"
+    real.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(real)
     server = build_mcp_server()
     async with Client(server) as client:
-        # Create project via symlink path
-        result1 = await client.call_tool(
-            "ensure_project", {"human_key": symlink_path}
-        )
+        base = (await client.call_tool("ensure_project", {"human_key": str(real)})).data
+        args = {"project_key": str(alias), "program": "test-program", "model": "test-model"}
+        legacy = (await client.call_tool("register_agent", args)).data
+        assert legacy["project_id"] == base["id"]
 
-        # The stored human_key should be the resolved (canonical) path
-        assert result1.data["human_key"] == real_path, \
-            f"human_key should be resolved path {real_path}, got {result1.data['human_key']}"
-
-        # Create project via real path - should return same project
-        result2 = await client.call_tool(
-            "ensure_project", {"human_key": real_path}
-        )
-
-        # Should be the same project
-        assert result1.data["id"] == result2.data["id"], \
-            "Symlink and real path should resolve to same project"
-        assert result1.data["slug"] == result2.data["slug"], \
-            "Symlink and real path should have same slug"
-
-        # Register an agent via the symlinked project_key and ensure it lands on the canonical project
-        agent_result = await client.call_tool(
-            "register_agent",
-            {"project_key": symlink_path, "program": "test-program", "model": "test-model"},
-        )
-        project = await get_project_from_db(real_path)
-        assert project is not None, "Canonical project should exist"
-        agent = await get_agent_from_db(project["id"], agent_result.data["name"])
-        assert agent is not None, "Agent registered via symlink should attach to canonical project"
+        separate = (await client.call_tool("ensure_project", {"human_key": str(alias)})).data
+        assert separate["id"] != base["id"]
+        assert separate["human_key"] == str(alias)
+        local = (await client.call_tool("register_agent", args)).data
+        assert local["project_id"] == separate["id"]
+        assert await get_agent_from_db(separate["id"], local["name"]) is not None
 
 
 # ============================================================================
