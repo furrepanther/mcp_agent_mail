@@ -188,16 +188,27 @@ async def test_notification_failure_is_returned_and_persisted(isolated_env, monk
     assert rows[0]["message_id"] == result.data["id"]
 
 
-def test_remote_route_rejects_retired_identity_and_unknown_host(monkeypatch):
+@pytest.mark.asyncio
+async def test_remote_route_rejects_retired_identity_and_unknown_host(isolated_env, monkeypatch):
     configure(monkeypatch)
+    async with Client(build_mcp_server()) as client:
+        await client.call_tool("ensure_project", {"human_key": "/tmp/mail-peer-project"})
+    local, remote = await app_module._partition_bridge_recipients(
+        ["BlueLake@/tmp/mail-peer-project", "RoseStone@Primus"], "cc"
+    )
+    assert local == ["project:tmp-mail-peer-project#BlueLake"]
+    assert [(r["host_key"], r["agent_name"], r["kind"]) for r in remote] == [("Primus", "RoseStone", "cc")]
+    with pytest.raises(ToolExecutionError) as qualified:
+        await app_module._partition_bridge_recipients(["project:tmp-mail-peer-project#SwiftCat"], "bcc")
+    assert qualified.value.error_type == "BRIDGE_RETIRED_IDENTITY"
     with pytest.raises(ToolExecutionError) as retired:
-        app_module._partition_bridge_recipients(["SwiftCat@Primus"], "to")
+        await app_module._partition_bridge_recipients(["SwiftCat@Primus"], "to")
     assert retired.value.error_type == "BRIDGE_RETIRED_IDENTITY"
     with pytest.raises(ToolExecutionError) as unknown:
-        app_module._partition_bridge_recipients(["RoseStone@Unconfigured"], "to")
+        await app_module._partition_bridge_recipients(["RoseStone@Unconfigured"], "to")
     assert unknown.value.error_type == "BRIDGE_PEER_HOST_MISMATCH"
     with pytest.raises(ToolExecutionError) as transport:
-        app_module._partition_bridge_recipients(["TealCove"], "to")
+        await app_module._partition_bridge_recipients(["TealCove"], "to")
     assert transport.value.error_type == "BRIDGE_TRANSPORT_IDENTITY_MISUSED"
     with pytest.raises(ToolExecutionError) as endpoint:
         app_module._validate_bridge_api_url("https://example.com/api/")
@@ -211,6 +222,35 @@ def test_async_file_lock_destructor_is_safe_during_module_teardown(tmp_path, mon
     monkeypatch.setattr(storage_module, "_LOCK_INSTANCES_GUARD", None)
     monkeypatch.setattr(storage_module, "_ACTIVE_LOCK_INSTANCES", None)
     lock.__del__()
+
+
+@pytest.mark.asyncio
+async def test_failed_sends_do_not_create_identities_or_approve_contacts(isolated_env, monkeypatch):
+    from sqlalchemy import select
+    from mcp_agent_mail.db import get_session
+    from mcp_agent_mail.models import Agent, AgentLink
+
+    configure(monkeypatch)
+    monkeypatch.setenv("MESSAGING_AUTO_REGISTER_RECIPIENTS", "true")
+    monkeypatch.setenv("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", "true")
+    async with Client(build_mcp_server()) as client:
+        token = await setup(client)
+        await client.call_tool("ensure_project", {"human_key": "/tmp/destination"})
+        for project in ("/home/Antigravity", "/tmp/destination"):
+            await client.call_tool("register_agent", {
+                "project_key": project, "program": "test", "model": "test", "name": "BlueLake",
+            })
+        async with get_session() as session:
+            agents_before = (await session.execute(select(Agent.id, Agent.name).order_by(Agent.id))).all()
+        for dest in ("RedStone", "RedStone@/tmp/destination", "BlueLake", "BlueLake@/tmp/destination") * 2:
+            with pytest.raises(ToolError, match="(Unable to send message|Contact approval required)"):
+                await client.call_tool("send_message", {
+                    "project_key": "/home/Antigravity", "sender_name": "PurpleCanyon", "sender_token": token,
+                    "to": [dest], "subject": "retry", "body_md": "test", "auto_contact_if_blocked": True,
+                })
+        async with get_session() as session:
+            assert (await session.execute(select(Agent.id, Agent.name).order_by(Agent.id))).all() == agents_before
+            assert (await session.execute(select(AgentLink.id))).all() == []
 
 
 @pytest.mark.asyncio

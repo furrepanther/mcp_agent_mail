@@ -2345,30 +2345,42 @@ def _split_bridge_recipient(candidate: str) -> tuple[str | None, str | None]:
     return host_key, agent_name
 
 
-def _partition_bridge_recipients(recipients: Sequence[str], kind: str) -> tuple[list[str], list[dict[str, str]]]:
+async def _partition_bridge_recipients(recipients: Sequence[str], kind: str) -> tuple[list[str], list[dict[str, str]]]:
     local: list[str] = []
     remote: list[dict[str, str]] = []
     for item in recipients:
-        host_key, agent_name = _split_bridge_recipient(item)
-        if host_key is None:
-            if agent_name:
-                try:
-                    validate_message_agent(agent_name, role="recipient")
-                except BridgeIdentityError as exc:
-                    raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
-                local.append(agent_name)
-            continue
-        if _is_local_bridge_host(host_key):
-            try:
-                validate_message_agent(agent_name or item, role="recipient")
-            except BridgeIdentityError as exc:
-                raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
-            local.append(agent_name or item)
-            continue
+        text = item.strip()
         try:
-            contract = configured_contract()
+            if text.startswith("project:") and "#" in text:
+                validate_message_agent(text.split("#", 1)[1], role="recipient")
+                local.append(text)
+                continue
+
+            host_key, agent_name = _split_bridge_recipient(text)
+            validate_message_agent(agent_name or "", role="recipient")
+            if host_key is None:
+                local.append(agent_name)
+                continue
+            if host_key.casefold() in {"datacube", "primus"}:
+                contract = configured_contract()
+                if host_key.casefold() == contract.local_host.casefold():
+                    local.append(agent_name)
+                    continue
+            elif _is_local_bridge_host(host_key):
+                local.append(agent_name)
+                continue
+            else:
+                # Name@project predates the peer bridge. Only a registered,
+                # exact project key or slug may select this contact-checked route.
+                async with get_session() as session:
+                    project_slug = (await session.execute(
+                        select(Project.slug).where(or_(Project.human_key == host_key, Project.slug == host_key))
+                    )).scalar_one_or_none()
+                if project_slug is not None:
+                    local.append(f"project:{project_slug}#{agent_name}")
+                    continue
+                contract = configured_contract()
             validate_peer_host(host_key, contract)
-            validate_message_agent(agent_name or item, role="recipient")
         except BridgeIdentityError as exc:
             raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
         remote.append(
@@ -7942,6 +7954,9 @@ def build_mcp_server() -> FastMCP:
             Short subject line that will be visible in inbox/outbox and search results.
         body_md : str
             GitHub-Flavored Markdown body. Image references can be file paths or data URIs.
+        auto_contact_if_blocked : bool
+            Legacy parameter. A blocked send returns the recipient and the approval required.
+            Use request_contact to initiate the separately authenticated handshake.
         cc, bcc : Optional[list[str]]
             Additional recipients by name.
         attachment_paths : Optional[list[str]]
@@ -8113,9 +8128,9 @@ def build_mcp_server() -> FastMCP:
             )
 
         remote_bridge_recipients: list[dict[str, str]] = []
-        to, remote_to = _partition_bridge_recipients(to, "to")
-        cc, remote_cc = _partition_bridge_recipients(cc or [], "cc")
-        bcc, remote_bcc = _partition_bridge_recipients(bcc or [], "bcc")
+        to, remote_to = await _partition_bridge_recipients(to, "to")
+        cc, remote_cc = await _partition_bridge_recipients(cc or [], "cc")
+        bcc, remote_bcc = await _partition_bridge_recipients(bcc or [], "bcc")
         remote_bridge_recipients.extend(remote_to)
         remote_bridge_recipients.extend(remote_cc)
         remote_bridge_recipients.extend(remote_bcc)
@@ -8364,136 +8379,24 @@ def build_mcp_server() -> FastMCP:
                     blocked_recipients.append(rec.name)
 
             if blocked_recipients:
-                remedies = [
-                    "Call request_contact(project_key, from_agent, to_agent) to request approval",
-                    "Call macro_contact_handshake(project_key, requester, target, auto_accept=true) to automate",
-                ]
-                attempted: list[str] = []
-                # Respect explicit flag or server default ergonomics
-                effective_auto_contact: bool = bool(auto_contact_if_blocked or getattr(settings_local, "messaging_auto_handshake_on_block", True))
-                if effective_auto_contact:
-                    try:
-                        from fastmcp.tools.tool import FunctionTool
-                        # Prefer a single handshake with auto_accept=true
-                        handshake = cast(FunctionTool, cast(Any, macro_contact_handshake))
-                        for nm in blocked_recipients:
-                            try:
-                                await handshake.run(
-                                    {
-                                        "ctx": ctx,
-                                        "project_key": project.human_key,
-                                        "requester": sender.name,
-                                        "target": nm,
-                                        "reason": "auto-handshake by send_message",
-                                        "auto_accept": True,
-                                        "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
-                                        "format": "json",
-                                    }
-                                )
-                                attempted.append(nm)
-                            except Exception:
-                                logger.exception("Failed to run auto-handshake for recipient %r", nm)
-
-                        # If auto-retry is enabled and at least one handshake happened, re-evaluate recipients once
-                        if settings_local.contact_auto_retry_enabled and attempted:
-                            blocked_recipients = []
-                            # Re-fetch recipient agents in batch for re-evaluation
-                            recipient_agents_retry = await _get_agents_batch_lenient(project, all_recipient_names)
-                            async with get_session() as s3b:
-                                for nm in to + (cc or []) + (bcc or []):
-                                    rec = recipient_agents_retry.get(nm)
-                                    if rec is None:
-                                        continue
-                                    if rec.name == sender.name:
-                                        continue
-                                    rec_policy = getattr(rec, "contact_policy", "auto").lower()
-                                    if rec_policy == "open":
-                                        continue
-                                    # After auto-approval, link should exist; double-check
-                                    link = await s3b.execute(
-                                        select(AgentLink)
-                                        .where(
-                                            cast(Any, AgentLink.a_project_id) == project.id,
-                                            cast(Any, AgentLink.a_agent_id) == sender.id,
-                                            cast(Any, AgentLink.b_project_id) == project.id,
-                                            cast(Any, AgentLink.b_agent_id) == rec.id,
-                                            cast(Any, AgentLink.status == "approved"),
-                                        )
-                                        .limit(1)
-                                    )
-                                    if link.first() is None:
-                                        blocked_recipients.append(rec.name)
-                    except Exception:
-                        logger.exception("Failed to run auto-handshakes or re-evaluate contacts after approval attempts")
-                if blocked_recipients:
-                    err_type: str = "CONTACT_REQUIRED"
-                    blocked_sorted = sorted(set(blocked_recipients))
-                    recipient_list = ", ".join(blocked_sorted)
-                    sample_target = blocked_sorted[0]
-                    project_expr = repr(project.human_key)
-                    sender_expr = repr(sender.name)
-                    target_expr = repr(sample_target)
-                    err_msg_parts = [
-                        f"Contact approval required for recipients: {recipient_list}.",
-                        (
-                            "Before retrying, request approval with "
-                            f"`request_contact(project_key={project_expr}, from_agent={sender_expr}, "
-                            f"to_agent={target_expr})` or run "
-                            f"`macro_contact_handshake(project_key={project_expr}, requester={sender_expr}, "
-                            f"target={target_expr}, auto_accept=True)`."
-                        ),
-                        "Alternatively, send your message inside a recent thread that already includes them by reusing its thread_id.",
-                    ]
-                    if attempted:
-                        err_msg_parts.append(
-                            f"Automatic handshake attempts already ran for: {', '.join(attempted)}; wait for approval or retry the suggested calls explicitly."
-                        )
-                    err_msg: str = " ".join(err_msg_parts)
-                    err_data: dict[str, Any] = {
-                        "recipients_blocked": sorted(set(blocked_recipients)),
-                        "remedies": remedies,
-                        "auto_contact_attempted": attempted,
-                    }
-                    # Provide actionable sample calls
-                    try:
-                        if blocked_recipients:
-                            examples: list[dict[str, Any]] = []
-                            # Show a macro example for the first blocked recipient
-                            examples.append(
-                                {
-                                    "tool": "macro_contact_handshake",
-                                    "arguments": {
-                                        "project_key": project.human_key,
-                                        "requester": sender.name,
-                                        "target": blocked_recipients[0],
-                                        "auto_accept": True,
-                                        "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
-                                    },
-                                }
-                            )
-                            # Also include direct request_contact examples
-                            for nm in blocked_recipients[:3]:
-                                examples.append(
-                                    {
-                                        "tool": "request_contact",
-                                        "arguments": {
-                                            "project_key": project.human_key,
-                                            "from_agent": sender.name,
-                                            "to_agent": nm,
-                                            "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
-                                        },
-                                    }
-                                )
-                            err_data["suggested_tool_calls"] = examples
-                    except Exception:
-                        logger.exception("Failed to build suggestion examples for blocked recipients")
-                    await ctx.error(f"{err_type}: {err_msg}")
-                    raise ToolExecutionError(
-                        err_type,
-                        err_msg,
-                        recoverable=True,
-                        data=err_data,
-                    )
+                blocked = sorted(set(blocked_recipients))
+                message = f"Contact approval required for recipients: {', '.join(blocked)}. Request approval before retrying."
+                await ctx.error(f"CONTACT_REQUIRED: {message}")
+                raise ToolExecutionError(
+                    "CONTACT_REQUIRED",
+                    message,
+                    recoverable=True,
+                    data={
+                        "recipients_blocked": blocked,
+                        "auto_contact_attempted": [],
+                        "suggested_tool_calls": [
+                            {"tool": "request_contact", "arguments": {
+                                "project_key": project.human_key, "from_agent": sender.name, "to_agent": name,
+                            }}
+                            for name in blocked
+                        ],
+                    },
+                )
         # Split recipients into local vs external (approved links)
         local_to: list[str] = []
         local_cc: list[str] = []
@@ -8673,183 +8576,24 @@ def build_mcp_server() -> FastMCP:
                 ) from err
 
             if unknown_local or unknown_external:
-                # Auto-register missing local recipients if enabled
-                if getattr(settings_local, "messaging_auto_register_recipients", True):
-                    # Best effort: try to register any unknown local recipients with sane defaults
-                    newly_registered: set[str] = set()
-                    for missing in list(unknown_local):
-                        try:
-                            _ = await _get_or_create_agent(
-                                project,
-                                missing,
-                                sender.program,
-                                sender.model,
-                                sender.task_description,
-                                settings,
-                            )
-                            newly_registered.add(missing)
-                        except Exception:
-                            logger.exception("Failed to auto-register recipient %r in project %r", missing, project.human_key)
-                    unknown_local.difference_update(newly_registered)
-                    # Re-run routing for any that were registered
-                    if newly_registered:
-                        from contextlib import suppress
-                        with suppress(_ContactBlocked):
-                            await _route(list(newly_registered), "to")
-                # Attempt cross-project handshakes for unknown external recipients if allowed
-                attempted_external: list[str] = []
-                try:
-                    effective_auto_contact = bool(auto_contact_if_blocked or getattr(settings_local, "messaging_auto_handshake_on_block", True))
-                    if effective_auto_contact and unknown_external:
-                        from fastmcp.tools.tool import FunctionTool
-                        handshake = cast(FunctionTool, cast(Any, macro_contact_handshake))
-                        # Iterate over a copy since we may mutate/resolve entries
-                        for label, names in list(unknown_external.items()):
-                            try:
-                                target_proj = await _get_project_by_identifier(label)
-                            except Exception:
-                                logger.debug("Failed to resolve external project %r for handshake", label, exc_info=True)
-                                continue
-                            for nm in list(names):
-                                try:
-                                    await handshake.run(
-                                        {
-                                            "ctx": ctx,
-                                            "project_key": project.human_key,
-                                            "requester": sender.name,
-                                            "target": nm,
-                                            "to_project": target_proj.human_key or target_proj.slug,
-                                            "reason": "auto-handshake by send_message",
-                                            "auto_accept": True,
-                                            "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
-                                            "register_if_missing": True,
-                                            "format": "json",
-                                        }
-                                    )
-                                    attempted_external.append(f"{nm}@{label}")
-                                except Exception:
-                                    logger.exception("Failed to run auto-handshake for external recipient %r@%r", nm, label)
-                        # Re-route any that we attempted to handshake for
-                        if attempted_external:
-                            from contextlib import suppress
-                            with suppress(_ContactBlocked):
-                                for item in attempted_external:
-                                    await _route([item], "to")
-                            # Purge unknown_external entries that now have approved links
-                            try:
-                                async with get_session() as scheck:
-                                    for label, names in list(unknown_external.items()):
-                                        try:
-                                            tproj = await _get_project_by_identifier(label)
-                                        except Exception:
-                                            logger.debug("Failed to verify approved links for project %r", label, exc_info=True)
-                                            continue
-                                        remaining: list[str] = []
-                                        for nm in list(names):
-                                            lookup_value = (nm or "").strip().lower()
-                                            rows = await scheck.execute(
-                                                select(AgentLink, Project, Agent)
-                                                .join(Project, Project.id == AgentLink.b_project_id)
-                                                .join(Agent, cast(Any, Agent.id == AgentLink.b_agent_id))
-                                                .where(
-                                                    cast(Any, AgentLink.a_project_id) == project.id,
-                                                    cast(Any, AgentLink.a_agent_id) == sender.id,
-                                                    cast(Any, AgentLink.status == "approved"),
-                                                    cast(Any, Project.id == tproj.id),
-                                                    cast(Any, func.lower(Agent.name) == lookup_value),
-                                                )
-                                                .limit(1)
-                                            )
-                                            if rows.first() is None:
-                                                remaining.append(nm)
-                                        if remaining:
-                                            unknown_external[label] = remaining
-                                        else:
-                                            unknown_external.pop(label, None)
-                            except Exception:
-                                logger.exception("Failed to purge resolved unknown_external entries after auto-handshakes")
-                except Exception:
-                    logger.exception("Failed to run auto-handshakes for unknown external recipients")
-                # If everything resolved after auto-actions, skip error path
-                still_unknown = bool(unknown_local) or any(v for v in unknown_external.values())
-                if not still_unknown:
-                    # All unknowns were resolved; continue to delivery
-                    pass
-                else:
-                    parts: list[str] = []
-                data_payload: dict[str, Any] = {}
-                if still_unknown and unknown_local:
-                    missing_local = sorted({name for name in unknown_local if name})
-                    parts.append(
-                        f"local recipients {', '.join(missing_local)} are not registered in project '{project.human_key}'"
-                    )
-                    data_payload["unknown_local"] = missing_local
-                if still_unknown and unknown_external:
-                    formatted_external = {
-                        label: sorted({name for name in names if name})
-                        for label, names in unknown_external.items()
-                    }
-                    ext_parts = [
-                        f"{', '.join(names)} @ {label}"
-                        for label, names in sorted(formatted_external.items())
-                        if names
-                    ]
-                    if ext_parts:
-                        parts.append(
-                            "external recipients missing approved contact links: " + "; ".join(ext_parts)
-                        )
-                    data_payload["unknown_external"] = formatted_external
-                # Include auto actions we tried
-                if still_unknown and attempted_external:
-                    data_payload["auto_contact_attempted_external"] = attempted_external
-                if still_unknown:
-                    hint = f"Use resource://agents/{project.slug} to list registered agents or register new identities."
-                    parts.append(hint)
-                    message = "Unable to send message — " + "; ".join(parts)
-                    data_payload["hint"] = hint
-                    # Provide concrete fix suggestions
-                    try:
-                        suggestions: list[dict[str, Any]] = []
-                        for name in data_payload.get("unknown_local", [])[:5]:
-                            suggestions.append(
-                                {
-                                    "tool": "register_agent",
-                                    "arguments": {
-                                        "project_key": project.human_key,
-                                        "name": name,
-                                        "program": sender.program,
-                                        "model": sender.model,
-                                        "task_description": sender.task_description,
-                                    },
-                                }
-                            )
-                        for label, names in (data_payload.get("unknown_external", {}) or {}).items():
-                            for nm in names[:5]:
-                                suggestions.append(
-                                    {
-                                        "tool": "macro_contact_handshake",
-                                        "arguments": {
-                                            "project_key": project.human_key,
-                                            "requester": sender.name,
-                                            "target": nm,
-                                            "to_project": label,
-                                            "auto_accept": True,
-                                            "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
-                                            "register_if_missing": True,
-                                        },
-                                    }
-                                )
-                        if suggestions:
-                            data_payload["suggested_tool_calls"] = suggestions
-                    except Exception:
-                        logger.exception("Failed to build suggestion tool calls for recipient errors")
-                    await ctx.error(f"RECIPIENT_NOT_FOUND: {message}")
-                    raise ToolExecutionError(
-                        "RECIPIENT_NOT_FOUND",
-                        message,
-                        recoverable=True,
-                        data=data_payload,
-                    )
+                details = []
+                if unknown_local:
+                    details.append(f"unregistered recipients in {project.human_key}: {', '.join(sorted(unknown_local))}")
+                for label, names in unknown_external.items():
+                    details.append(f"missing approved contacts in {label}: {', '.join(sorted(set(names)))}")
+                hint = f"Check resource://agents/{project.slug} and request contact approval from an existing recipient."
+                message = "Unable to send message — " + "; ".join(details) + ". " + hint
+                await ctx.error(f"RECIPIENT_NOT_FOUND: {message}")
+                raise ToolExecutionError(
+                    "RECIPIENT_NOT_FOUND",
+                    message,
+                    recoverable=True,
+                    data={
+                        "unknown_local": sorted(unknown_local),
+                        "unknown_external": {label: sorted(set(names)) for label, names in unknown_external.items()},
+                        "hint": hint,
+                    },
+                )
 
         deliveries: list[dict[str, Any]] = []
         # Local deliver if any
@@ -9840,9 +9584,9 @@ def build_mcp_server() -> FastMCP:
         # Match send_message: federated Name@Host recipients must be removed
         # before local/cross-project routing and queued through the bridge.
         remote_bridge_recipients: list[dict[str, str]] = []
-        to_names, remote_to = _partition_bridge_recipients(to_names, "to")
-        cc_list, remote_cc = _partition_bridge_recipients(cc_list, "cc")
-        bcc_list, remote_bcc = _partition_bridge_recipients(bcc_list, "bcc")
+        to_names, remote_to = await _partition_bridge_recipients(to_names, "to")
+        cc_list, remote_cc = await _partition_bridge_recipients(cc_list, "cc")
+        bcc_list, remote_bcc = await _partition_bridge_recipients(bcc_list, "bcc")
         remote_bridge_recipients.extend(remote_to)
         remote_bridge_recipients.extend(remote_cc)
         remote_bridge_recipients.extend(remote_bcc)
