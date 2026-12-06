@@ -11,6 +11,7 @@ import contextlib
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from starlette.routing import Mount
 
 from mcp_agent_mail import config as _config
 from mcp_agent_mail.app import build_mcp_server
@@ -40,7 +41,8 @@ def _tools_call_payload(name: str) -> dict:
 
 
 @pytest.fixture()
-def http_app(monkeypatch):
+def http_app(isolated_env, monkeypatch):
+    monkeypatch.setenv("HTTP_RBAC_DEFAULT_ROLE", "writer")
     monkeypatch.setenv("HTTP_BEARER_TOKEN", "token250")
     monkeypatch.setenv("HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED", "false")
     # The default deployment shape: base '/api' (stateless), '/mcp' compat
@@ -143,11 +145,40 @@ async def test_mcp_and_api_mounts_are_distinct_apps(http_app):
     (stateful vs stateless), not the same app under two names."""
     mounted = {}
     for route in http_app.routes:
-        path = getattr(route, "path", None)
-        app = getattr(route, "app", None)
-        if path in ("/mcp", "/api") and app is not None:
-            mounted[path] = app
+        if isinstance(route, Mount) and route.path in ("/mcp", "/api"):
+            mounted[route.path] = route.app
     assert set(mounted) == {"/mcp", "/api"}
     assert mounted["/mcp"] is not mounted["/api"], (
         "'/mcp' (stateful) and '/api' (stateless) must be distinct MCP apps"
     )
+
+
+@pytest.mark.asyncio
+async def test_session_owner_can_read_own_inbox_across_http_calls(http_app):
+    project = "/test/http/session-owner"
+    transport = ASGITransport(app=http_app)
+    async with (
+        http_app.router.lifespan_context(http_app),
+        AsyncClient(transport=transport, base_url="http://test") as client,
+    ):
+        init = await client.post("/mcp", headers=AUTH, json=_initialize_payload())
+        init.raise_for_status()
+        headers = {**AUTH, "mcp-session-id": init.headers["mcp-session-id"]}
+        initialized = await client.post(
+            "/mcp/", headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
+        )
+        initialized.raise_for_status()
+
+        async def call(name, arguments):
+            body = _tools_call_payload(name)
+            body["params"]["arguments"] = arguments
+            response = await client.post("/mcp/", headers=headers, json=body)
+            response.raise_for_status()
+            result = response.json()["result"]
+            assert not result.get("isError"), result
+            return result
+
+        await call("ensure_project", {"human_key": project})
+        owner = await call("register_agent", {"project_key": project, "program": "test", "model": "test"})
+        name = owner["structuredContent"]["name"]
+        await call("fetch_inbox", {"project_key": project, "agent_name": name})
