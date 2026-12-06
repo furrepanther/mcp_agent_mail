@@ -4094,6 +4094,8 @@ async def _get_or_create_agent(
     model: str,
     task_description: str,
     settings: Settings,
+    *,
+    authorize_existing: Callable[[Agent], Agent] | None = None,
 ) -> Agent:
     if project.id is None:
         raise ValueError("Project must have an id before creating agents.")
@@ -4176,6 +4178,13 @@ async def _get_or_create_agent(
             )
             agent = result.scalars().first()
             if agent:
+                if not explicit_name_used:
+                    desired_name = await _generate_unique_agent_name(project, settings, None)
+                    continue
+                if authorize_existing is None:
+                    # Cross-project delivery needs an existing sender alias for addressing only.
+                    return agent
+                authorize_existing(agent)
                 agent.program = program
                 agent.model = model
                 agent.task_description = task_description
@@ -4190,6 +4199,7 @@ async def _get_or_create_agent(
                 name=desired_name,
                 program=program,
                 model=model,
+                registration_token=secrets.token_urlsafe(32) if authorize_existing else None,
                 task_description=task_description,
             )
             session.add(candidate)
@@ -4205,7 +4215,7 @@ async def _get_or_create_agent(
                     session.expunge(candidate)
 
                 if explicit_name_used:
-                    # Another concurrent call created this identity; treat as idempotent update.
+                    # A concurrent registration may have inserted the same identity.
                     result = await session.execute(
                         select(Agent).where(
                             cast(Any, Agent.project_id == project.id),
@@ -4215,14 +4225,8 @@ async def _get_or_create_agent(
                     agent = result.scalars().first()
                     if agent is None:
                         raise
-                    agent.program = program
-                    agent.model = model
-                    agent.task_description = task_description
-                    agent.last_active_ts = _naive_utc()
-                    session.add(agent)
-                    await session.commit()
-                    await session.refresh(agent)
-                    break
+                    # Re-enter the normal existing-row authorization path.
+                    continue
 
                 # Auto-generated name collision under concurrency: pick a new name and retry.
                 desired_name = await _generate_unique_agent_name(project, settings, None)
@@ -6313,6 +6317,11 @@ def build_mcp_server() -> FastMCP:
         action: str,
     ) -> Agent:
         agent = await _get_agent(project, agent_name)
+        return _authenticate_agent_record(ctx, project, agent, provided_token, token_param=token_param, action=action)
+
+    def _authenticate_agent_record(
+        ctx: Context, project: Project, agent: Agent, provided_token: Optional[str], *, token_param: str, action: str,
+    ) -> Agent:
         if _session_is_bound_to_agent(ctx, project, agent):
             _bind_session_agent(ctx, project, agent)
             return agent
@@ -6348,6 +6357,19 @@ def build_mcp_server() -> FastMCP:
 
         _bind_session_agent(ctx, project, agent)
         return agent
+
+    async def _register_session_identity(
+        ctx: Context, project: Project, name: str | None, program: str, model: str, description: str,
+        settings: Settings, registration_token: str | None, action: str,
+    ) -> Agent:
+        def authorize_existing(agent: Agent) -> Agent:
+            return _authenticate_agent_record(
+                ctx, project, agent, registration_token, token_param="registration_token", action=action,
+            )
+
+        return await _get_or_create_agent(
+            project, name, program, model, description, settings, authorize_existing=authorize_existing,
+        )
 
     async def _resolve_authenticated_agent(
         ctx: Context,
@@ -6893,7 +6915,7 @@ def build_mcp_server() -> FastMCP:
         Semantics
         ---------
         - If `name` is omitted, a random adjective+noun name is auto-generated.
-        - Reusing the same `name` updates the profile (program/model/task) and
+        - Authenticated reuse of the same `name` updates the profile (program/model/task) and
           refreshes `last_active_ts`.
         - A `profile.json` file is written under `agents/<Name>/` in the project archive.
 
@@ -6965,18 +6987,10 @@ def build_mcp_server() -> FastMCP:
         ap = (attachments_policy or "auto").lower()
         if ap not in {"auto", "inline", "file"}:
             ap = "auto"
-        if name:
-            existing_agent = await _find_agent_optional(project, name)
-            if existing_agent is not None:
-                await _authenticate_agent(
-                    ctx,
-                    project,
-                    existing_agent.name,
-                    registration_token,
-                    token_param="registration_token",
-                    action="register_agent for an existing identity",
-                )
-        agent = await _get_or_create_agent(project, name, program, model, task_description, settings)
+        agent = await _register_session_identity(
+            ctx, project, name, program, model, task_description, settings, registration_token,
+            "register_agent for an existing identity",
+        )
         # Persist attachment policy if changed
         if getattr(agent, "attachments_policy", None) != ap:
             async with get_session() as session:
@@ -9891,7 +9905,6 @@ def build_mcp_server() -> FastMCP:
             Time to live for the contact approval request (default: 7 days).
         """
         project = await _get_project_by_identifier(project_key)
-        settings = get_settings()
         a = await _authenticate_agent(
             ctx,
             project,
@@ -9914,25 +9927,13 @@ def build_mcp_server() -> FastMCP:
             except Exception:
                 target_project = project
                 target_name = to_agent
-        try:
-            b = await _get_agent(target_project, target_name)
-        except (NoResultFound, ToolExecutionError) as exc:
-            # Check if this is a NOT_FOUND error we can handle with register_if_missing
-            is_not_found = isinstance(exc, NoResultFound) or (
-                isinstance(exc, ToolExecutionError) and exc.error_type == "NOT_FOUND"
+        if register_if_missing:
+            raise ToolExecutionError(
+                "AUTO_REGISTRATION_DISABLED",
+                "A contact request cannot create an Agent Mail identity. Use a registered target.",
+                recoverable=False,
             )
-            if is_not_found and register_if_missing and validate_agent_name_format(target_name):
-                # Create the missing target identity using provided metadata (best effort)
-                b = await _get_or_create_agent(
-                    target_project,
-                    target_name,
-                    program or "unknown",
-                    model or "unknown",
-                    task_description or "",
-                    settings,
-                )
-            else:
-                raise
+        b = await _get_agent(target_project, target_name)
         # Warn on TTL auto-correction
         if ttl_seconds < 60:
             await ctx.info(
@@ -10620,18 +10621,10 @@ def build_mcp_server() -> FastMCP:
         _validate_program_model(program, model)
         settings = get_settings()
         project = await _ensure_project(human_key)
-        if agent_name:
-            existing_agent = await _find_agent_optional(project, agent_name)
-            if existing_agent is not None:
-                await _authenticate_agent(
-                    ctx,
-                    project,
-                    existing_agent.name,
-                    registration_token,
-                    token_param="registration_token",
-                    action="macro_start_session for an existing identity",
-                )
-        agent = await _get_or_create_agent(project, agent_name, program, model, task_description, settings)
+        agent = await _register_session_identity(
+            ctx, project, agent_name, program, model, task_description, settings, registration_token,
+            "macro_start_session for an existing identity",
+        )
         agent, token = await _ensure_agent_registration_token(agent)
         _bind_session_agent(ctx, project, agent)
 
@@ -10709,18 +10702,10 @@ def build_mcp_server() -> FastMCP:
         project = await _get_project_by_identifier(project_key)
         if register_if_missing:
             _validate_program_model(program, model)
-            if agent_name:
-                existing_agent = await _find_agent_optional(project, agent_name)
-                if existing_agent is not None:
-                    await _authenticate_agent(
-                        ctx,
-                        project,
-                        existing_agent.name,
-                        registration_token,
-                        token_param="registration_token",
-                        action="macro_prepare_thread for an existing identity",
-                    )
-            agent = await _get_or_create_agent(project, agent_name, program, model, task_description, settings)
+            agent = await _register_session_identity(
+                ctx, project, agent_name, program, model, task_description, settings, registration_token,
+                "macro_prepare_thread for an existing identity",
+            )
         else:
             if not agent_name:
                 raise ValueError("agent_name is required when register_if_missing is False.")

@@ -117,10 +117,14 @@ async def get_message_recipients(message_id: int) -> list[dict]:
         return [dict(row) for row in result.mappings()]
 
 
-def delete_database_and_storage(settings) -> tuple[Path, Path]:
+async def delete_database_and_storage(settings) -> tuple[Path, Path]:
     """Delete the database and storage directory, returning their paths."""
     from mcp_agent_mail.cli import resolve_sqlite_database_path
 
+    from mcp_agent_mail.db import reset_database_state_async
+
+    # An offline restore closes the old pool before unlinking the database and WAL.
+    await reset_database_state_async()
     db_path = resolve_sqlite_database_path(settings.database.url)
     storage_path = Path(settings.storage.root)
 
@@ -352,7 +356,7 @@ class TestDisasterRecoveryE2E:
         # ================================================================
         # Step 4: Delete database and storage (simulate disaster)
         # ================================================================
-        db_path, storage_path = delete_database_and_storage(settings)
+        db_path, storage_path = await delete_database_and_storage(settings)
         assert not db_path.exists(), "Database should be deleted"
         assert not storage_path.exists(), "Storage should be deleted"
 
@@ -433,6 +437,7 @@ class TestDisasterRecoveryE2E:
                 {
                     "project_key": project_key,
                     "agent_name": agent2_name,
+                    "registration_token": agent2.data["registration_token"],
                     "include_bodies": True,
                 },
             )
@@ -575,7 +580,7 @@ class TestPartialRecovery:
         archive_path = archives[0]
 
         # Completely delete database and storage
-        delete_database_and_storage(settings)
+        await delete_database_and_storage(settings)
 
         # Restore
         result = runner.invoke(
@@ -660,6 +665,7 @@ class TestMultipleArchives:
                 {
                     "project_key": project_key,
                     "sender_name": agent_name,
+                    "sender_token": agent.data["registration_token"],
                     "to": [agent_name],
                     "subject": "Third message",
                     "body_md": "Second archive state.",
@@ -671,7 +677,7 @@ class TestMultipleArchives:
         assert result.exit_code == 0
 
         # Delete everything
-        delete_database_and_storage(settings)
+        await delete_database_and_storage(settings)
 
         # Restore from FIRST archive (should have only 2 messages)
         result = runner.invoke(
@@ -772,7 +778,7 @@ class TestStorageRepoIntegrity:
         archive_path = archives[0]
 
         # Delete everything
-        delete_database_and_storage(settings)
+        await delete_database_and_storage(settings)
 
         # Restore
         result = runner.invoke(

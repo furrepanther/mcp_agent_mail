@@ -796,3 +796,21 @@ async def test_eligible_delivery_behind_unchanged_blocked_rows(isolated_env, mon
             for row_id in ids[:-1]:
                 row = await session.get(app_module.AgentMailBridgeDelivery, row_id)
                 assert row.status == "blocked" and row.attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_direct_contact_request_keeps_identity_roster_fixed(isolated_env, monkeypatch):
+    from sqlalchemy import select
+
+    configure(monkeypatch)
+    async with Client(build_mcp_server()) as client:
+        token = await setup(client)
+        request = {
+            "project_key": "/home/Antigravity", "from_agent": "PurpleCanyon", "to_agent": "RedLake",
+            "registration_token": token, "register_if_missing": True,
+        }
+        with pytest.raises(ToolError, match="cannot create an Agent Mail identity"):
+            await client.call_tool("request_contact", request)
+        async with app_module.get_session() as session:
+            assert (await session.execute(select(app_module.Agent.name))).scalars().all() == ["PurpleCanyon"]
+            assert (await session.execute(select(app_module.AgentLink.id))).scalars().all() == []

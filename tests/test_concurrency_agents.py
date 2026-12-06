@@ -150,7 +150,13 @@ async def setup_agent(client: Client, project_key: str, suffix: str = "") -> str
             "task_description": f"Concurrency test agent {suffix}",
         },
     )
-    return result.data["name"]
+    name = result.data["name"]
+    # Opt in before generating load so the sends exercise storage and archive concurrency.
+    await client.call_tool("set_contact_policy", {
+        "project_key": project_key, "agent_name": name, "policy": "open",
+        "registration_token": result.data["registration_token"],
+    })
+    return name
 
 
 # ============================================================================
@@ -832,7 +838,7 @@ class TestRaceConditions:
 
     @pytest.mark.asyncio
     async def test_simultaneous_agent_registration_same_name(self, isolated_env):
-        """Multiple clients try to register the same agent name - idempotent."""
+        """Multiple authenticated clients refresh the same identity idempotently."""
         await ensure_schema()
         project_key = f"/test/concurrent/agent-register/{random_id()}"
         num_attempts = 10
@@ -840,6 +846,11 @@ class TestRaceConditions:
         server = build_mcp_server()
         async with Client(server) as bootstrap:
             await bootstrap.call_tool("ensure_project", {"human_key": project_key})
+
+            owner = await bootstrap.call_tool("register_agent", {
+                "project_key": project_key, "program": "test", "model": "test", "name": "GreenLake",
+            })
+            owner_token = owner.data["registration_token"]
 
         async def register_agent_same_name():
             async with Client(server) as client:
@@ -849,6 +860,7 @@ class TestRaceConditions:
                         "project_key": project_key,
                         "program": "test",
                         "model": "test",
+                        "registration_token": owner_token,
                         "name": "GreenLake",
                         "task_description": "simultaneous registration",
                     },
