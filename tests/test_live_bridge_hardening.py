@@ -509,3 +509,23 @@ async def test_contact_handshake_reports_target_approval_result(isolated_env, mo
 
     assert result.data["status"] == "approved"
     assert result.data["response"]["approved"] is True
+
+
+@pytest.mark.asyncio
+async def test_watchdog_share_skips_both_memory_mirror_entrypoints(monkeypatch):
+    from types import SimpleNamespace
+
+    def unexpected_call(*args, **kwargs):
+        pytest.fail("Watchdog notice scheduled a Memory Fabric write")
+
+    monkeypatch.setattr(asyncio, "create_task", unexpected_call)
+    monkeypatch.setattr(asyncio, "to_thread", unexpected_call)
+    settings = SimpleNamespace(memory_fabric_mirror_enabled=True)
+    payload = {"subject": "Primus core service outage: Memory Fabric tunnel"}
+    args = (settings, None, None, [], payload, "<!-- ag-share-id: 42 -->")
+    app_module._schedule_memory_fabric_mail_mirror(*args)
+    await app_module._mirror_message_to_memory_fabric(*args)
+    assert not app_module._is_machine_coordination_notice(payload, "Ordinary operator mail")
+    assert not app_module._is_machine_coordination_notice(
+        {"subject": "Repair request"}, "ag-share-id: 43\nagent-mail-control: executable=true"
+    )
