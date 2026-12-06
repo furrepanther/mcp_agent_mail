@@ -502,12 +502,12 @@ function buildThreadList(db, limit = 50000) {
       SELECT
         id,
         subject,
-        COALESCE(body_md, '') AS body_md,
+        latest_snippet,
         COALESCE(thread_id, '') AS thread_id,
         created_ts,
         importance,
         project_id
-      FROM messages
+      FROM message_overview_mv
     ),
     keyed AS (
       SELECT
@@ -532,7 +532,7 @@ function buildThreadList(db, limit = 50000) {
         LIMIT 1
       ) AS latest_importance,
       (
-        SELECT substr(body_md, 1, 160) FROM keyed k2
+        SELECT substr(latest_snippet, 1, 160) FROM keyed k2
         WHERE k2.thread_key = k.thread_key
         ORDER BY datetime(k2.created_ts) DESC, k2.id DESC
         LIMIT 1
@@ -581,8 +581,8 @@ function getThreadMessages(threadKey, limit = 50000) {
   if (threadKey === "all") {
     sql = `SELECT id, subject, created_ts, importance,
               CASE WHEN thread_id IS NULL OR thread_id = '' THEN printf('msg:%d', id) ELSE thread_id END AS thread_key,
-              substr(COALESCE(body_md, ''), 1, 280) AS snippet
-       FROM messages
+              latest_snippet AS snippet
+       FROM message_overview_mv
        ORDER BY datetime(created_ts) DESC, id DESC
        LIMIT ?`;
     params = [limit];
@@ -592,11 +592,11 @@ function getThreadMessages(threadKey, limit = 50000) {
   } else {
     sql = `SELECT id, subject, created_ts, importance,
               CASE WHEN thread_id IS NULL OR thread_id = '' THEN printf('msg:%d', id) ELSE thread_id END AS thread_key,
-              substr(COALESCE(body_md, ''), 1, 280) AS snippet
-       FROM messages
-       WHERE (thread_id = ?) OR (thread_id IS NULL AND printf('msg:%d', id) = ?)
+              latest_snippet AS snippet
+       FROM message_overview_mv
+       WHERE thread_key = ?
        ORDER BY datetime(created_ts) ASC, id ASC`;
-    params = [threadKey, threadKey];
+    params = [threadKey];
     explainQuery(state.db, sql, params, "getThreadMessages (specific)");
     statement = state.db.prepare(sql);
     statement.bind(params);
@@ -1222,18 +1222,16 @@ function viewerController() {
           COALESCE(ov.latest_snippet, '') AS latest_snippet,
           COALESCE(ov.attachment_count, 0) AS attachment_count,
           COALESCE(ov.recipients, '') AS recipients,
-          COALESCE(a.name, 'Unknown') AS sender
+          COALESCE(NULLIF(ov.sender_name, ''), 'Unknown') AS sender
         FROM messages m
-        LEFT JOIN agents a ON a.id = m.sender_id
         LEFT JOIN message_overview_mv ov ON ov.id = m.id
         WHERE
-          (m.thread_id = ?)
-          OR (m.thread_id IS NULL AND printf('msg:%d', m.id) = ?)
+          COALESCE(NULLIF(ov.thread_id, ''), printf('msg:%d', m.id)) = ?
         ORDER BY datetime(m.created_ts) ASC, m.id ASC
       `);
 
       try {
-        stmt.bind([threadKey, threadKey]);
+        stmt.bind([threadKey]);
         while (stmt.step()) {
           results.push(stmt.getAsObject());
         }

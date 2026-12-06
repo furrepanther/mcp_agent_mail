@@ -4,7 +4,6 @@ import json
 import shutil
 import sqlite3
 import threading
-import time
 import warnings
 from pathlib import Path
 from zipfile import ZipFile
@@ -221,7 +220,7 @@ def test_share_export_end_to_end(monkeypatch, tmp_path: Path) -> None:
 
 @pytest.mark.usefixtures("isolated_env")
 def test_viewer_playwright_smoke(monkeypatch, tmp_path: Path) -> None:
-    playwright_sync = pytest.importorskip("playwright.sync_api")
+    from playwright import sync_api as playwright_sync
 
     db_path = tmp_path / "playwright.sqlite3"
     storage_root = tmp_path / "storage"
@@ -258,18 +257,24 @@ def test_viewer_playwright_smoke(monkeypatch, tmp_path: Path) -> None:
     host, port = server.server_address[:2]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    time.sleep(0.25)
 
     try:
         with playwright_sync.sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
             context = browser.new_context()
             page = context.new_page()
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
             server_host = host or "127.0.0.1"
             page.goto(f"http://{server_host}:{port}/viewer/index.html", wait_until="networkidle")
-            page.wait_for_selector("#message-list li")
-            first_entry = page.inner_text("#message-list li:nth-child(1)")
-            assert "Integration Test" in (first_entry or "")
+            message = page.locator("#virtual-message-list .message-row").filter(has_text="Integration Test")
+            heading = page.get_by_role("heading", name="Integration Test", exact=True, level=1)
+            playwright_sync.expect(heading).to_be_visible()
+            message.click()
+            playwright_sync.expect(heading).to_be_hidden()
+            message.click()
+            playwright_sync.expect(heading).to_be_visible()
+            assert errors == []
             # Ensure sanitization removed inline script execution.
             xss_value = page.evaluate("window._xss || null")
             assert xss_value is None

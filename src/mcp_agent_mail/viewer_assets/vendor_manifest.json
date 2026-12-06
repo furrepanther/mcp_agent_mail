@@ -1,4 +1,16 @@
 {
+  "alpinejs": {
+    "version": "3.14.1",
+    "source": "https://registry.npmjs.org/alpinejs/-/alpinejs-3.14.1.tgz",
+    "files": {
+      "alpine.min.js": {
+        "sha256": "358d9afbb1ab5befa2f48061a30776e5bcd7707f410a606ba985f98bc3b1c034"
+      },
+      "alpine.LICENSE.txt": {
+        "sha256": "5f05c4925dd3edf049a70b4b403ac0dd43b20f72501d9359911ddd25d5ac657d"
+      }
+    }
+  },
   "sql_js": {
     "version": "1.10.1",
     "source": "https://github.com/sql-js/sql.js/releases/tag/v1.10.1",
