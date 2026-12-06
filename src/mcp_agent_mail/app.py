@@ -2748,6 +2748,10 @@ def _parse_mcp_tool_payload(raw_text: str) -> Any:
     result = payload.get("result")
     if not isinstance(result, dict):
         return result
+    if result.get("isError", False) is not False:
+        # An MCP tool failure can arrive in an HTTP 200 response. Its content
+        # is diagnostic text and may contain sensitive request values.
+        raise RuntimeError("Peer MCP tool reported failure (isError). Check the receiver's operational events.")
     structured = result.get("structuredContent")
     if structured is not None:
         if isinstance(structured, dict) and "result" in structured:

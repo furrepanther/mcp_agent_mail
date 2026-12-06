@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import socket
 from contextlib import asynccontextmanager
 
@@ -911,3 +912,19 @@ async def test_intake_validation_failure_is_visible(isolated_env, monkeypatch, o
     assert [(row["code"], row["occurrences"]) for row in rows] == [(code, 2)]
     assert rows[0]["actor_agent"] == ""
     assert identities.data["remote"] == []
+
+
+@pytest.mark.parametrize("sse", [False, True])
+def test_peer_mcp_tool_failure_never_returns_content(sse):
+    def envelope(result):
+        message = json.dumps({"jsonrpc": "2.0", "id": 1, "result": result})
+        return f"event: message\ndata: {message}\n\n" if sse else message
+
+    diagnostic = "Private request details"
+    failure = {"isError": True, "content": [{"type": "text", "text": diagnostic}]}
+    with pytest.raises(RuntimeError, match="Peer MCP tool reported failure") as exc:
+        app_module._parse_mcp_tool_payload(envelope(failure))
+    assert diagnostic not in str(exc.value)
+    receipt = {"id": 9}
+    for flag in ({}, {"isError": False}):
+        assert app_module._parse_mcp_tool_payload(envelope({**flag, "structuredContent": receipt})) == receipt
