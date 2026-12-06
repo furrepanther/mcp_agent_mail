@@ -578,6 +578,9 @@ async def test_watchdog_share_skips_both_memory_mirror_entrypoints(monkeypatch):
     [
         ("dest_project_key", " ", "BRIDGE_PEER_PROJECT_REQUIRED"),
         ("source_project_key", "", "BRIDGE_LOCAL_PROJECT_REQUIRED"),
+        ("source_agent", "SwiftCat", "BRIDGE_RETIRED_IDENTITY"),
+        ("source_agent", "RoseStone", "BRIDGE_LOCAL_OWNER_MISMATCH"),
+        ("source_host", "Primus", "BRIDGE_SOURCE_HOST_MISMATCH"),
         ("dest_agent", "SwiftCat", "BRIDGE_RETIRED_IDENTITY"),
     ],
 )
@@ -703,3 +706,93 @@ async def test_real_signal_write_failure_keeps_mail_and_allows_immediate_recover
         signal.unlink()
         fresh = (await client.call_tool("send_message", send)).data["deliveries"][0]["payload"]
         assert fresh["notification_state"] == "delivered" and signal.is_file()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("late_failure", [True, False])
+async def test_late_flush_cannot_replace_recovered_receipt(isolated_env, monkeypatch, late_failure):
+    from datetime import timedelta
+
+    configure(monkeypatch)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def peer(**kwargs):
+        if started.is_set():
+            return {"id": "current-receipt"}
+        started.set()
+        await release.wait()
+        if late_failure:
+            raise ConnectionError("old connection closed")
+        return {"id": "late-receipt"}
+
+    monkeypatch.setattr(app_module, "_call_bridge_peer_tool", peer)
+    async with Client(build_mcp_server()) as client:
+        await setup(client)
+        sent = await client.call_tool("send_message", {
+            "project_key": "/home/Antigravity", "sender_name": "PurpleCanyon",
+            "to": ["RoseStone@Primus"], "subject": "claim recovery", "body_md": "one durable receipt",
+        })
+        row_id = sent.data["bridge_deliveries"][0]["id"]
+        old = asyncio.create_task(app_module._flush_bridge_deliveries_once(limit=1))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            async with app_module.get_session() as session:
+                row = await session.get(app_module.AgentMailBridgeDelivery, row_id)
+                row.updated_ts = app_module._naive_utc() - timedelta(hours=1)
+                await session.commit()
+            recovered = await app_module._flush_bridge_deliveries_once(limit=1)
+            assert recovered["delivered"] == 1
+        finally:
+            release.set()
+            late = await old
+
+        async with app_module.get_session() as session:
+            row = await session.get(app_module.AgentMailBridgeDelivery, row_id)
+            assert (row.status, row.remote_message_id, row.attempts) == ("delivered", "current-receipt", 2)
+            assert row.last_error == ""
+        assert late["results"][0]["transport_state"] == "superseded"
+        assert late["delivered"] == late["failed"] == late["retry"] == 0
+
+
+def test_legacy_rosestone_envelope_has_only_one_direction():
+    from mcp_agent_mail.bridge_identity import BridgeIdentityError, configured_contract, resolve_message_provenance
+
+    with pytest.raises(BridgeIdentityError, match="authenticated Primus"):
+        resolve_message_provenance(
+            source_agent="TealCove", source_host="Datacube", body_md=BODY,
+            transport_mailbox=None, contract=configured_contract("Primus"),
+        )
+
+
+@pytest.mark.asyncio
+async def test_eligible_delivery_behind_unchanged_blocked_rows(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    calls = []
+
+    async def peer(**kwargs):
+        calls.append(kwargs["arguments"]["subject"])
+        return {"id": 901}
+
+    monkeypatch.setattr(app_module, "_call_bridge_peer_tool", peer)
+    async with Client(build_mcp_server()) as client:
+        await setup(client)
+        ids = []
+        for index in range(6):
+            sent = await client.call_tool("send_message", {
+                "project_key": "/home/Antigravity", "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"], "subject": f"job-{index}", "body_md": "test",
+            })
+            ids.append(sent.data["bridge_deliveries"][0]["id"])
+        async with app_module.get_session() as session:
+            for row_id in ids[:-1]:
+                row = await session.get(app_module.AgentMailBridgeDelivery, row_id)
+                row.dest_host = "retired-route"
+                row.status = "blocked"
+                row.last_error = "bridge peer is not configured or disabled"
+            await session.commit()
+        result = await app_module._flush_bridge_deliveries_once(limit=1)
+        assert result["delivered"] == 1 and calls == ["job-5"]
+        async with app_module.get_session() as session:
+            for row_id in ids[:-1]:
+                row = await session.get(app_module.AgentMailBridgeDelivery, row_id)
+                assert row.status == "blocked" and row.attempts == 0

@@ -40,6 +40,7 @@ from .config import DatabaseSettings, Settings, clear_settings_cache, get_settin
 T = TypeVar("T")
 _logger = logging.getLogger(__name__)
 
+_pending_engine_disposals: set[asyncio.Task[None]] = set()
 _engine: AsyncEngine | None = None
 _session_factory: async_sessionmaker[AsyncSession] | None = None
 _schema_ready = False
@@ -714,41 +715,50 @@ async def ensure_schema(settings: Settings | None = None) -> None:
         _schema_ready = True
 
 
-def reset_database_state() -> None:
-    """Test helper to reset global engine/session state."""
+def _detach_database_engine() -> AsyncEngine | None:
     global _engine, _session_factory, _schema_ready, _schema_lock
-    # Dispose any existing engine/pool first to avoid leaking file descriptors across tests.
-    if _engine is not None:
-        engine = _engine
-        try:
-            # Prefer a full async dispose when possible (aiosqlite uses background threads).
-            try:
-                running = asyncio.get_running_loop()
-            except RuntimeError:
-                running = None
-
-            if running is not None and running.is_running():
-                # Can't block; fall back to sync pool disposal (best effort).
-                engine.sync_engine.dispose()
-            else:
-                try:
-                    loop = asyncio.get_event_loop()
-                except RuntimeError:
-                    loop = None
-                if loop is not None and not loop.is_running() and not loop.is_closed():
-                    loop.run_until_complete(engine.dispose())
-                else:
-                    asyncio.run(engine.dispose())
-        except Exception:
-            # Last resort: sync pool disposal.
-            with suppress(Exception):
-                engine.sync_engine.dispose()
+    engine = _engine
     _engine = None
     _session_factory = None
     _schema_ready = False
     _schema_lock = None
     # Tests frequently mutate env vars; keep settings cache in sync with DB resets.
     clear_settings_cache()
+    return engine
+
+
+async def reset_database_state_async() -> None:
+    """Close pooled async connections on the caller's loop before reopening the database."""
+    engine = _detach_database_engine()
+    if engine is not None:
+        await engine.dispose()
+
+
+def reset_database_state() -> None:
+    """Reset cached database state from synchronous startup or test code."""
+    engine = _detach_database_engine()
+    if engine is not None:
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None:
+            # A synchronous caller cannot drain an async pool on its running loop.
+            # Hand disposal to that loop. Callers needing completion await the async API.
+            task = running.create_task(engine.dispose())
+            _pending_engine_disposals.add(task)
+            task.add_done_callback(_on_engine_disposed)
+        else:
+            asyncio.run(engine.dispose())
+
+
+def _on_engine_disposed(task: asyncio.Task[None]) -> None:
+    _pending_engine_disposals.discard(task)
+    if not task.cancelled():
+        try:
+            task.result()
+        except Exception:
+            _logger.exception("database.engine_disposal_failed")
 
 
 def _apply_add_column_migration(connection: Any, migration_sql: str) -> None:

@@ -27,6 +27,7 @@ from mcp_agent_mail.db import (
     get_session,
     get_session_factory,
     reset_database_state,
+    reset_database_state_async,
     retry_on_db_lock,
     track_queries,
 )
@@ -47,7 +48,7 @@ class TestDatabaseAutoCreation:
         assert not db_path.exists()
 
         monkeypatch.setenv("DATABASE_URL", f"sqlite+aiosqlite:///{db_path}")
-        reset_database_state()
+        await reset_database_state_async()
 
         await ensure_schema()
 
@@ -512,3 +513,24 @@ class TestSQLiteConfiguration:
 
         # 1 = NORMAL
         assert sync_mode == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("await_disposal", [False, True])
+async def test_reset_disposes_checked_in_connections_on_running_loop(isolated_env, caplog, await_disposal):
+    from mcp_agent_mail import db
+
+    await db.ensure_schema()
+    original = db.get_engine()
+    pool = original.sync_engine.pool
+    assert pool.checkedin() > 0
+    if await_disposal:
+        await db.reset_database_state_async()
+    else:
+        db.reset_database_state()
+        await asyncio.gather(*db._pending_engine_disposals)
+    assert db._engine is None
+    assert pool.checkedin() == 0
+    assert not [r for r in caplog.records if r.levelname == "ERROR"]
+    await db.ensure_schema()
+    assert db.get_engine() is not original

@@ -141,7 +141,11 @@ def resolve_message_provenance(
                 "BRIDGE_TRANSPORT_SOURCE_MISMATCH",
                 "A TealCove source envelope must identify TealCove as its transport mailbox.",
             )
-        if _key(source_host) != _key(contract.peer_host) or not _ROSESTONE_BODY_PROVENANCE.search(body_md or ""):
+        if (
+            contract.local_host != "Datacube"
+            or _key(source_host) != "primus"
+            or not _ROSESTONE_BODY_PROVENANCE.search(body_md or "")
+        ):
             raise BridgeIdentityError(
                 "BRIDGE_SOURCE_PROVENANCE_UNVERIFIABLE",
                 "TealCove is transport metadata; the authenticated Primus body must identify RoseStone as author.",

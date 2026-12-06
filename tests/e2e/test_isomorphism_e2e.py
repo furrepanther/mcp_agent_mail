@@ -21,7 +21,7 @@ from mcp_agent_mail import share
 from mcp_agent_mail.app import ToolExecutionError, _compile_pathspec, _patterns_overlap, build_mcp_server
 from mcp_agent_mail.cli import _collect_preview_status
 from mcp_agent_mail.config import clear_settings_cache, get_settings
-from mcp_agent_mail.db import ensure_schema, get_session, reset_database_state
+from mcp_agent_mail.db import ensure_schema, get_session, reset_database_state_async
 from mcp_agent_mail.http import build_http_app
 from mcp_agent_mail.storage import ensure_archive
 from tests.e2e.utils import assert_matches_golden, make_console, render_phase, write_log
@@ -723,7 +723,7 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
         write_log("phase2_verification", phase2_metrics)
 
         # Recreate FTS tables/triggers so later snapshot scrubbing succeeds.
-        reset_database_state()
+        await reset_database_state_async()
         await ensure_schema()
 
         reservations_snapshot = _parse_resource_json(

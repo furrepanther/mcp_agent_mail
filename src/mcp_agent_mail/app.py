@@ -36,7 +36,7 @@ import httpx
 from fastmcp import Context, FastMCP
 from git import Repo
 from git.exc import InvalidGitRepositoryError, NoSuchPathError
-from sqlalchemy import and_ as _sa_and, asc as _sa_asc, bindparam, case, delete as _sa_delete, desc as _sa_desc, exists as _sa_exists, func, or_ as _sa_or, select as _sa_select, text, update as _sa_update
+from sqlalchemy import and_ as _sa_and, asc as _sa_asc, bindparam, case, delete as _sa_delete, desc as _sa_desc, exists as _sa_exists, func, or_ as _sa_or, select as _sa_select, text, tuple_, update as _sa_update
 from sqlalchemy.exc import IntegrityError, NoResultFound, OperationalError, TimeoutError as SATimeoutError
 from sqlalchemy.orm import aliased
 
@@ -4832,6 +4832,48 @@ async def _queue_bridge_deliveries(
     return queued
 
 
+async def _bridge_flush_candidate_ids(
+    statuses: set[str], stale_cutoff: datetime, dest_host: str, page_size: int,
+) -> AsyncIterator[int]:
+    """Scan the work present at entry, releasing each database read before network I/O."""
+    delivery = AgentMailBridgeDelivery
+    priority = case(
+        (func.lower(Message.importance).in_(["urgent", "high"]), 0),
+        (func.lower(Message.importance).in_(["low", "background"]), 2),
+        else_=1,
+    )
+    async with get_session() as session:
+        last_id = (await session.execute(select(func.max(delivery.id)))).scalar_one()
+    if last_id is None:
+        return
+    page = (
+        select(priority, delivery.created_ts, delivery.id)
+        .outerjoin(Message, Message.id == delivery.local_message_id)
+        .where(
+            delivery.id <= last_id,
+            _sa_or(delivery.status.in_(statuses), _sa_and(
+                delivery.status == "sending", delivery.updated_ts <= stale_cutoff,
+            )),
+        )
+        .order_by(priority, delivery.created_ts, delivery.id)
+        .limit(page_size)
+    )
+    if dest_host:
+        page = page.where(func.lower(delivery.dest_host) == dest_host.strip().lower())
+    cursor = None
+    while True:
+        query = page
+        if cursor is not None:
+            query = query.where(tuple_(priority, delivery.created_ts, delivery.id) > cursor)
+        async with get_session() as session:
+            rows = (await session.execute(query)).all()
+        for _, _, row_id in rows:
+            yield row_id
+        if len(rows) < page_size:
+            return
+        cursor = tuple(rows[-1])
+
+
 async def _flush_bridge_deliveries_once(
     *,
     dest_host: str = "",
@@ -4852,39 +4894,13 @@ async def _flush_bridge_deliveries_once(
     results: list[dict[str, Any]] = []
     processed = 0
 
-    async with get_session() as session:
-        stmt = (
-            select(AgentMailBridgeDelivery)
-            .outerjoin(Message, Message.id == AgentMailBridgeDelivery.local_message_id)
-            .where(AgentMailBridgeDelivery.status.in_([*wanted_statuses, "sending"]))
-            .order_by(
-                case(
-                    (func.lower(Message.importance).in_(["urgent", "high"]), 0),
-                    (func.lower(Message.importance).in_(["normal", "routine", "medium"]), 1),
-                    (func.lower(Message.importance).in_(["low", "background"]), 2),
-                    else_=1,
-                ),
-                AgentMailBridgeDelivery.created_ts.asc(),
-            )
-            .limit(limit * 4)
-        )
-        if dest_host:
-            stmt = stmt.where(func.lower(AgentMailBridgeDelivery.dest_host) == dest_host.strip().lower())
-        rows = await session.execute(stmt)
-        candidates = rows.scalars().all()
-
-    for delivery in candidates:
+    async for delivery_id in _bridge_flush_candidate_ids(wanted_statuses, stale_cutoff, dest_host, limit * 4):
         if processed >= limit:
             break
-        status = (delivery.status or "").strip().lower()
-        if status == "sending" and delivery.updated_ts > stale_cutoff:
-            continue
-        if _delivery_terminal_status(status):
-            continue
 
         async with get_session() as session:
             current_result = await session.execute(
-                select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery.id)
+                select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery_id)
             )
             current = current_result.scalars().first()
             if current is None:
@@ -4980,6 +4996,10 @@ async def _flush_bridge_deliveries_once(
             try:
                 contract = configured_contract()
                 validate_local_owner(os.getenv("AGENT_MAIL_AGENT", ""), contract)
+                validate_message_agent(current.source_agent, role="message source")
+                validate_local_owner(current.source_agent, contract)
+                if current.source_host.strip().casefold() != contract.local_host.casefold():
+                    raise BridgeIdentityError("BRIDGE_SOURCE_HOST_MISMATCH", "Queued source host differs from local host.")
                 validate_peer_host(peer.host_key, contract)
                 validate_peer_project(peer.project_key, contract)
                 validate_peer_project(remote_project_key, contract)
@@ -5129,52 +5149,51 @@ async def _flush_bridge_deliveries_once(
                 duplicate = bool(remote_payload.get("duplicate"))
             if not remote_message_id:
                 raise RuntimeError("peer response did not prove durable message receipt")
-            async with get_session() as session:
-                current_result = await session.execute(
-                    select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery.id)
-                )
-                current = current_result.scalars().first()
-                if current is not None:
-                    now = _naive_utc()
-                    current.status = "delivered"
-                    current.remote_message_id = remote_message_id or current.remote_message_id
-                    current.delivered_ts = current.delivered_ts or now
-                    current.completed_ts = current.completed_ts or now
-                    current.last_error = ""
-                    current.updated_ts = now
-                    session.add(current)
-                    await session.commit()
-                    await session.refresh(current)
-                    result_payload = _bridge_delivery_dict(current)
-                else:
-                    result_payload = delivery_snapshot
-            result_payload.update({"transport_state": "delivered", "duplicate": duplicate})
-            results.append(result_payload)
         except Exception as exc:
-            error_text = _redact_peer_secret(str(exc), peer_token)
-            async with get_session() as session:
-                current_result = await session.execute(
-                    select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery.id)
-                )
-                current = current_result.scalars().first()
-                if current is not None:
-                    now = _naive_utc()
-                    current.status = "failed" if attempt_count >= max_attempts else "retry"
-                    current.last_error = error_text
-                    current.updated_ts = now
-                    session.add(current)
-                    await session.commit()
-                    await session.refresh(current)
-                    result_payload = _bridge_delivery_dict(current)
-                else:
-                    result_payload = delivery_snapshot
-            result_payload.update({"transport_state": "failed" if attempt_count >= max_attempts else "retry"})
-            results.append(result_payload)
+            state = "failed" if attempt_count >= max_attempts else "retry"
+            changes = {"status": state, "last_error": _redact_peer_secret(str(exc), peer_token)}
+            duplicate = False
+        else:
+            state = "delivered"
+            arrived = _naive_utc()
+            changes = {
+                "status": state,
+                "remote_message_id": remote_message_id,
+                "delivered_ts": func.coalesce(AgentMailBridgeDelivery.delivered_ts, arrived),
+                "completed_ts": func.coalesce(AgentMailBridgeDelivery.completed_ts, arrived),
+                "last_error": "",
+            }
+        # A worker that lost its claim may finish after its successor. Only the
+        # current attempt may publish a receipt or put the delivery back in retry.
+        async with get_session() as session:
+            finish = await session.execute(
+                _sa_update(AgentMailBridgeDelivery).where(
+                    AgentMailBridgeDelivery.id == delivery_id,
+                    AgentMailBridgeDelivery.bridge_id == bridge_id,
+                    AgentMailBridgeDelivery.status == "sending",
+                    AgentMailBridgeDelivery.attempts == attempt_count,
+                ).values(**changes, updated_ts=_naive_utc())
+            )
+            current = await session.get(AgentMailBridgeDelivery, delivery_id)
+            if current is None or current.bridge_id != bridge_id:
+                result_payload = {
+                    **delivery_snapshot, "transport_state": "failed",
+                    "last_error": "bridge delivery record disappeared before its outcome could be saved",
+                }
+            elif finish.rowcount == 0:
+                result_payload = {**_bridge_delivery_dict(current), "transport_state": "superseded"}
+            else:
+                result_payload = {**_bridge_delivery_dict(current), "transport_state": state}
+                if state == "delivered":
+                    result_payload["duplicate"] = duplicate
+            await session.commit()
+        results.append(result_payload)
         processed += 1
 
     summary = {
         "processed": processed,
         "delivered": sum(1 for item in results if item.get("transport_state") == "delivered"),
+        "superseded": sum(1 for item in results if item.get("transport_state") == "superseded"),
         "blocked": sum(1 for item in results if item.get("transport_state") == "blocked"),
         "retry": sum(1 for item in results if item.get("transport_state") == "retry"),
         "failed": sum(1 for item in results if item.get("transport_state") == "failed"),
