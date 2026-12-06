@@ -95,6 +95,7 @@ async def _measure_file_reservation_commit_delta(
     *,
     project_key: str,
     agent_name: str,
+    registration_token: str,
 ) -> int:
     """Return number of archive commits added after a file_reservation_paths call."""
     settings = get_settings()
@@ -107,6 +108,7 @@ async def _measure_file_reservation_commit_delta(
             {
                 "project_key": project_key,
                 "agent_name": agent_name,
+                "registration_token": registration_token,
                 "paths": ["src/a.py", "src/b.py"],
                 "ttl_seconds": 3600,
                 "exclusive": True,
@@ -190,14 +192,6 @@ async def _stabilize_timestamps(base: datetime) -> None:
                 {"inception": inception, "last_active": last_active, "id": row[0]},
             )
 
-        rows = await session.execute(text("SELECT id FROM messages ORDER BY id"))
-        for row in rows.fetchall():
-            ts = base + timedelta(seconds=200 + int(row[0]))
-            await session.execute(
-                text("UPDATE messages SET created_ts = :ts WHERE id = :id"),
-                {"ts": ts, "id": row[0]},
-            )
-
         rows = await session.execute(
             text("SELECT message_id, agent_id, read_ts, ack_ts FROM message_recipients")
         )
@@ -253,6 +247,25 @@ async def _stabilize_timestamps(base: datetime) -> None:
         await session.commit()
 
 
+def _stabilize_message_timestamps(payload: Any, base: datetime) -> None:
+    """Normalize message timestamps in test output without rewriting attested rows."""
+    if isinstance(payload, dict):
+        message_id = payload.get("id")
+        if (
+            isinstance(message_id, int)
+            and "created_ts" in payload
+            and any(key in payload for key in ("subject", "body_md", "from"))
+        ):
+            payload["created_ts"] = _iso_at(
+                base, offset_seconds=200 + message_id
+            )
+        for value in payload.values():
+            _stabilize_message_timestamps(value, base)
+    elif isinstance(payload, list):
+        for value in payload:
+            _stabilize_message_timestamps(value, base)
+
+
 def _touch_bundle_files(bundle_root: Path, base: float) -> None:
     files = sorted([p for p in bundle_root.rglob("*") if p.is_file()])
     for idx, path in enumerate(files):
@@ -268,6 +281,7 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
     monkeypatch.setenv("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", "false")
     monkeypatch.setenv("TOOLS_LOG_ENABLED", "false")
     monkeypatch.setenv("LOG_RICH_ENABLED", "false")
+    monkeypatch.setenv("ALLOW_ABSOLUTE_ATTACHMENT_PATHS", "true")
     clear_settings_cache()
 
     console = make_console()
@@ -295,11 +309,27 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
                 "register_agent",
                 {"project_key": alpha_key, "program": "codex", "model": "gpt-5", "name": name},
             )
-        for name in agents_beta:
+        # These alpha fixtures participate in a prearranged group conversation.
+        # Have each recipient approve BlueLake before exercising message delivery.
+        for recipient in agents_alpha[1:]:
             await client.call_tool(
+                "request_contact",
+                {"project_key": alpha_key, "from_agent": "BlueLake", "to_agent": recipient},
+            )
+            approval = _tool_data(await client.call_tool(
+                "respond_contact",
+                {"project_key": alpha_key, "from_agent": "BlueLake", "to_agent": recipient, "accept": True},
+            ))
+            assert approval["approved"] and approval["updated"] == 1
+        blue_lake_beta_token = None
+        for name in agents_beta:
+            registered = await client.call_tool(
                 "register_agent",
                 {"project_key": beta_key, "program": "codex", "model": "gpt-5", "name": name},
             )
+            if name == "BlueLake":
+                blue_lake_beta_token = _tool_data(registered).get("registration_token")
+        assert blue_lake_beta_token, "Beta BlueLake registration must provide an authentication token"
         await client.call_tool(
             "set_contact_policy",
             {"project_key": beta_key, "agent_name": "BlueLake", "policy": "open"},
@@ -462,6 +492,7 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
             server,
             project_key=perf_key,
             agent_name=perf_agent_name,
+            registration_token=perf_agent["registration_token"],
         )
         assert commit_delta == 1, f"Expected 1 commit, got {commit_delta}"
 
@@ -600,17 +631,36 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
         followup_resource = _parse_resource_json(
             await client.read_resource(f"resource://message/{followup_id}?project={alpha_key}")
         )
+        await client.call_tool(
+            "whois",
+            {
+                "project_key": beta_key,
+                "agent_name": "BlueLake",
+                "registration_token": blue_lake_beta_token,
+                "include_recent_commits": False,
+            },
+        )
         beta_message_resource = _parse_resource_json(
             await client.read_resource(f"resource://message/{beta_message_id}?project={beta_key}")
         )
 
-        inbox_since_ts = (base_time + timedelta(seconds=200 + followup_id - 1)).isoformat()
+        inbox_since_ts = _iso_at(
+            base_time, offset_seconds=200 + followup_id - 1
+        )
+        inbox_since_query = message_resource.get("created_ts")
         inbox = _tool_data(
             await client.call_tool(
                 "fetch_inbox",
-                {"project_key": alpha_key, "agent_name": "RedStone", "include_bodies": True, "since_ts": inbox_since_ts, "limit": 10},
+                {
+                    "project_key": alpha_key,
+                    "agent_name": "RedStone",
+                    "include_bodies": True,
+                    "since_ts": inbox_since_query,
+                    "limit": 10,
+                },
             )
         )
+        assert len(inbox) == 1 and inbox[0].get("id") == followup_id
         mailbox = _parse_resource_json(
             await client.read_resource(f"resource://mailbox/RedStone?project={alpha_key}&limit=5")
         )
@@ -705,6 +755,10 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
                 entry["expires_ts"] = _iso_at(base_time, offset_seconds=600 + res_id)
                 if entry.get("released_ts") is not None:
                     entry["released_ts"] = _iso_at(base_time, offset_seconds=700 + res_id)
+                if entry.get("last_mail_activity_ts") is not None:
+                    entry["last_mail_activity_ts"] = _iso_at(
+                        base_time, offset_seconds=200 + followup_id
+                    )
         contacts.sort(key=lambda entry: entry.get("to") or "")
         for idx, entry in enumerate(contacts, start=1):
             if "updated_ts" in entry:
@@ -794,6 +848,11 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
         _touch_bundle_files(bundle_root, base=1_725_000_000.0)
         preview_status = _collect_preview_status(bundle_root)
         verify = share.verify_bundle(bundle_root)
+        assert preview_status.get("signature")
+        preview_status_for_golden = dict(preview_status)
+        # The bundle signature covers SQLite rows with real send timestamps;
+        # verifier output separately records stable integrity status.
+        preview_status_for_golden["signature"] = "<bundle_signature>"
         phases.append(
             {
                 "phase": "share_export",
@@ -915,9 +974,11 @@ async def test_isomorphism_e2e_suite(isolated_env, tmp_path: Path, monkeypatch) 
                 "viewer_data": bundle_artifacts.viewer_data,
             },
             "verify": verify,
-            "preview_status": preview_status,
+            "preview_status": preview_status_for_golden,
         },
     }
+    _stabilize_message_timestamps(result, base_time)
+    _stabilize_message_timestamps(phases, base_time)
 
     update = os.getenv("E2E_UPDATE", "") == "1"
     assert_matches_golden(
