@@ -208,6 +208,11 @@ class AgentMailBridgeDelivery(SQLModel, table=True):
     message_revision: int = Field(default=0, sa_column_kwargs={"server_default": "0"})
     supersedes_message_id: Optional[str] = Field(default=None, max_length=128)
     remote_message_id: Optional[str] = Field(default=None, max_length=128)
+    # Legacy deliveries predate notification receipts and must not be
+    # reclassified as newly failed after a schema migration.
+    remote_notification_state: str = Field(
+        default="legacy_unobserved", max_length=32, sa_column_kwargs={"server_default": "legacy_unobserved"}
+    )
     status: str = Field(default="queued", max_length=32)
     attempts: int = Field(default=0)
     last_error: str = Field(default="", max_length=2048)

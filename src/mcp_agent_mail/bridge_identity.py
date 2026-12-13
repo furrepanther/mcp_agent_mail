@@ -43,7 +43,7 @@ _CONTRACTS = {
 }
 
 _RETIRED_IDENTITIES = frozenset(
-    {"AmberGrove", "GreenStone", "SwiftCat", "mister-fixit"}
+    {"AmberGrove", "GreenStone", "SwiftCat"}
 )
 _TRANSPORT_MAILBOXES = frozenset({"TealCove"})
 _ROSESTONE_BODY_PROVENANCE = re.compile(

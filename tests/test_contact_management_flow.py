@@ -792,9 +792,12 @@ async def test_macro_contact_handshake_auto_accept(isolated_env):
     server = build_mcp_server()
     async with Client(server) as client:
         project_key = "/test/contact/macro_auto"
-        agent_a, agent_b = await setup_two_agents(client, project_key)
+        await client.call_tool("ensure_project", {"human_key": project_key})
+        requester = await client.call_tool("register_agent", {"project_key": project_key, "program": "test", "model": "test"})
+        target = await client.call_tool("register_agent", {"project_key": project_key, "program": "test", "model": "test"})
+        agent_a, agent_b = requester.data["name"], target.data["name"]
 
-        # Use macro with auto_accept
+        # The target must explicitly authorize auto-acceptance.
         await client.call_tool(
             "macro_contact_handshake",
             {
@@ -802,6 +805,7 @@ async def test_macro_contact_handshake_auto_accept(isolated_env):
                 "requester": agent_a,
                 "target": agent_b,
                 "auto_accept": True,
+                "target_registration_token": target.data["registration_token"],
             },
         )
 
@@ -812,8 +816,8 @@ async def test_macro_contact_handshake_auto_accept(isolated_env):
         assert agent_a_id is not None, "Agent A should exist"
         assert agent_b_id is not None, "Agent B should exist"
         link = await get_agent_link_from_db(agent_a_id, agent_b_id)
-        if link:
-            assert link["status"] == "approved"
+        assert link is not None
+        assert link["status"] == "approved"
 
 
 # ============================================================================

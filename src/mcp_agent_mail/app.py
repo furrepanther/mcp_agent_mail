@@ -2470,6 +2470,7 @@ def _bridge_delivery_dict(delivery: AgentMailBridgeDelivery) -> dict[str, Any]:
             "supersedes_message_id": delivery_supersedes,
         },
         "remote_message_id": delivery.remote_message_id,
+        "remote_notification_state": delivery.remote_notification_state,
         "status": delivery.status,
         "attempts": delivery.attempts,
         "last_error": delivery.last_error,
@@ -5223,13 +5224,22 @@ async def _flush_bridge_deliveries_once(
             )
             remote_message_id = ""
             duplicate = False
+            remote_notification_state = "unknown"
             if isinstance(remote_payload, dict):
+                notification_state = remote_payload.get("notification_state")
+                if isinstance(notification_state, str) and notification_state in {
+                    "delivered", "coalesced", "disabled", "failed", "pending", "status_persist_failed"
+                }:
+                    remote_notification_state = notification_state
                 receipt_id = remote_payload.get("id")
                 if isinstance(receipt_id, str):
                     remote_message_id = receipt_id.strip()
                 elif type(receipt_id) is int and receipt_id > 0:
                     remote_message_id = str(receipt_id)
-                duplicate = bool(remote_payload.get("duplicate"))
+                duplicate_flag = remote_payload.get("duplicate", False)
+                if not isinstance(duplicate_flag, bool):
+                    raise RuntimeError("peer response contained an invalid duplicate flag")
+                duplicate = duplicate_flag
             if not remote_message_id:
                 raise RuntimeError("peer response did not prove durable message receipt")
         except Exception as exc:
@@ -5250,6 +5260,7 @@ async def _flush_bridge_deliveries_once(
             changes = {
                 "status": state,
                 "remote_message_id": remote_message_id,
+                "remote_notification_state": remote_notification_state,
                 "delivered_ts": func.coalesce(AgentMailBridgeDelivery.delivered_ts, arrived),
                 "completed_ts": func.coalesce(AgentMailBridgeDelivery.completed_ts, arrived),
                 "last_error": "",
@@ -5281,7 +5292,35 @@ async def _flush_bridge_deliveries_once(
         results.append(result_payload)
         processed += 1
 
+    # Unchanged blocked and parked rows are intentionally skipped in this
+    # flush.  Report their durable totals so an idle poll is not a clean bill
+    # of health and a restarted transport can surface pre-existing failures.
+    async with get_session() as session:
+        delivery_status = cast(Any, AgentMailBridgeDelivery.status)
+        stmt = select(delivery_status, func.count()).where(
+            delivery_status.in_(["blocked", "failed", "waiting_for_peer"])
+        )
+        if dest_host:
+            stmt = stmt.where(func.lower(AgentMailBridgeDelivery.dest_host) == dest_host.strip().lower())
+        unresolved_rows = (await session.execute(stmt.group_by(delivery_status))).all()
+        unresolved = {str(status): int(count) for status, count in unresolved_rows}
+        unconfirmed_stmt = select(func.count()).select_from(AgentMailBridgeDelivery).where(
+            delivery_status.in_(["delivered", "completed", "read", "acknowledged"]),
+            cast(Any, AgentMailBridgeDelivery.remote_notification_state).in_(
+                ["unknown", "pending", "failed", "status_persist_failed"]
+            ),
+        )
+        if dest_host:
+            unconfirmed_stmt = unconfirmed_stmt.where(
+                func.lower(AgentMailBridgeDelivery.dest_host) == dest_host.strip().lower()
+            )
+        notification_unconfirmed = int((await session.execute(unconfirmed_stmt)).scalar_one())
+
     summary = {
+        "remote_notification_unconfirmed_total": notification_unconfirmed,
+        "blocked_total": unresolved.get("blocked", 0),
+        "failed_total": unresolved.get("failed", 0),
+        "waiting_for_peer_total": unresolved.get("waiting_for_peer", 0),
         "processed": processed,
         "delivered": sum(1 for item in results if item.get("transport_state") == "delivered"),
         "superseded": sum(1 for item in results if item.get("transport_state") == "superseded"),
@@ -6403,9 +6442,13 @@ def build_mcp_server() -> FastMCP:
         *,
         token_param: str,
         action: str,
+        require_explicit_token: bool = False,
     ) -> Agent:
         agent = await _get_agent(project, agent_name)
-        return _authenticate_agent_record(ctx, project, agent, provided_token, token_param=token_param, action=action)
+        return _authenticate_agent_record(
+            ctx, project, agent, provided_token, token_param=token_param, action=action,
+            require_explicit_token=require_explicit_token,
+        )
 
     async def _authenticate_message_author(
         ctx: Context, project: Project, name: str, token: Optional[str], *, action: str,
@@ -6433,8 +6476,11 @@ def build_mcp_server() -> FastMCP:
 
     def _authenticate_agent_record(
         ctx: Context, project: Project, agent: Agent, provided_token: Optional[str], *, token_param: str, action: str,
+        require_explicit_token: bool = False,
     ) -> Agent:
-        if _session_is_bound_to_agent(ctx, project, agent):
+        # A supplied credential must be checked even if this session has
+        # previously authenticated as the same agent.
+        if not require_explicit_token and not provided_token and _session_is_bound_to_agent(ctx, project, agent):
             _bind_session_agent(ctx, project, agent)
             return agent
 
@@ -6453,8 +6499,7 @@ def build_mcp_server() -> FastMCP:
             raise ToolExecutionError(
                 "AUTHENTICATION_REQUIRED",
                 (
-                    f"{action} requires {token_param} for agent '{agent.name}', unless this MCP session has already "
-                    "authenticated as that agent."
+                    f"{action} requires {token_param} for agent '{agent.name}'."
                 ),
                 recoverable=True,
                 data={"agent_name": agent.name, "project_key": project.human_key, "token_param": token_param},
@@ -10152,10 +10197,10 @@ def build_mcp_server() -> FastMCP:
             needs_intro = bool(request_key and link.intro_message_id is None and link.status == "pending")
 
         intro_alerts = []
-        scope = dict(
-            project_key=project.human_key, actor_agent=a.name, target_agent=b.name,
-            correlation_id=request_key or "",
-        )
+        scope = {
+            "project_key": project.human_key, "actor_agent": a.name, "target_agent": b.name,
+            "correlation_id": request_key or "",
+        }
         if needs_intro:
             try:
                 intro = await _deliver_message(
@@ -11101,8 +11146,25 @@ def build_mcp_server() -> FastMCP:
                 recoverable=True,
             )
 
-        # Fast path: for same-project auto-accept handshakes (used heavily by send_message),
-        # approve the AgentLink directly without generating extra "intro" messages.
+        # Auto-approval requires explicit target consent even when this session
+        # previously authenticated multiple agents.  Validate before creating
+        # a pending request so an invalid target token leaves no partial link.
+        if auto_accept:
+            try:
+                approval_project = await _get_project_by_identifier(target_project_key or project_key)
+                await _authenticate_agent(
+                    ctx, approval_project, real_target, target_registration_token,
+                    token_param="target_registration_token",
+                    action="macro_contact_handshake target approval",
+                    require_explicit_token=True,
+                )
+            except Exception as exc:
+                await record_handshake_failure(
+                    getattr(exc, "error_type", "TARGET_APPROVAL_FAILED"), type(exc).__name__
+                )
+                raise
+
+        # Fast path: approve the same-project link without an intro message.
         if auto_accept and not target_project_key and not (welcome_subject and welcome_body):
             try:
                 a = await _authenticate_agent(

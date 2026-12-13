@@ -614,6 +614,10 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
                 ack_ts DATETIME,
                 completed_ts DATETIME
             );
+            INSERT INTO agent_mail_bridge_deliveries
+                (bridge_id, source_host, source_agent, dest_host, dest_agent, status, created_ts, updated_ts)
+            VALUES ('legacy-delivery', 'Datacube', 'PurpleCanyon', 'Primus', 'RoseStone',
+                    'delivered', '2026-01-01 00:00:00', '2026-01-01 00:00:00');
             """
         )
         connection.commit()
@@ -627,6 +631,9 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
             row[1] for row in (await session.execute(text("PRAGMA table_info(agent_mail_bridge_deliveries)"))).all()
         }
         peer_columns = {row[1] for row in (await session.execute(text("PRAGMA table_info(agent_mail_peers)"))).all()}
+        legacy_notification = (await session.execute(text(
+            "SELECT remote_notification_state FROM agent_mail_bridge_deliveries WHERE bridge_id='legacy-delivery'"
+        ))).scalar_one()
         triggers = {
             row[0]
             for row in (
@@ -651,6 +658,8 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
         delivery_columns
     )
     assert "bridge_protocol_version" in peer_columns
+    assert "remote_notification_state" in delivery_columns
+    assert legacy_notification == "legacy_unobserved"
     assert triggers == {"messages_legacy_attestation_immutable", "messages_attested_immutable"}
 
 

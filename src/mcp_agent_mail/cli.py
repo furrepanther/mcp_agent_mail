@@ -3605,6 +3605,23 @@ def _call_local_agent_mail_tool(api_url: str, tool_name: str, arguments: dict[st
     return _parse_bridge_mcp_response(response.text)
 
 
+def _bridge_flush_unresolved(result: Any) -> tuple[int, int, int, int]:
+    """Validate transport status before reporting an idle flush as healthy."""
+    if not isinstance(result, dict):
+        raise ValueError("bridge flush returned no structured status")
+    for field in (
+        "processed", "retry", "failed", "blocked_total", "failed_total",
+        "waiting_for_peer_total", "remote_notification_unconfirmed_total",
+    ):
+        value = result.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"bridge flush returned invalid or missing {field}")
+    return (
+        result["blocked_total"], result["failed_total"], result["waiting_for_peer_total"],
+        result["remote_notification_unconfirmed_total"],
+    )
+
+
 @mail_app.command("bridge-flush")
 def mail_bridge_flush(
     api_url: Annotated[str, typer.Option("--api-url", help="Local Agent Mail MCP HTTP endpoint.")] = "http://127.0.0.1:8766/api/",
@@ -3627,7 +3644,14 @@ def mail_bridge_flush(
         },
         timeout_s + 5.0,
     )
+    try:
+        unresolved = _bridge_flush_unresolved(result)
+    except ValueError as exc:
+        console.print_json(data={"error": str(exc)})
+        raise typer.Exit(code=1) from exc
     console.print_json(data=result)
+    if any(unresolved) or result["retry"] or result["failed"]:
+        raise typer.Exit(code=1)
 
 
 @mail_app.command("bridge-transport-loop")
@@ -3651,6 +3675,8 @@ def mail_bridge_transport_loop(
 ) -> None:
     """Continuously push queued cross-system bridge deliveries to peers."""
     interval = max(1.0, min(300.0, float(interval_s)))
+    last_unresolved: tuple[int, int, int, int] | None = None
+    last_error: str | None = None
     while True:
         started = time.monotonic()
         try:
@@ -3666,11 +3692,22 @@ def mail_bridge_transport_loop(
                 },
                 timeout_s + 5.0,
             )
-            if not isinstance(result, dict) or int(result.get("processed", 0) or 0) > 0:
+            unresolved = _bridge_flush_unresolved(result)
+            changed = unresolved != last_unresolved and (any(unresolved) or bool(last_unresolved and any(last_unresolved)))
+            if result["processed"] > 0 or changed or last_error is not None:
                 console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "result": result})
+            last_unresolved = unresolved
+            last_error = None
         except Exception as exc:
-            console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "error": str(exc)})
+            error = f"{type(exc).__name__}: {exc}"
+            if error != last_error:
+                console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "error": error})
+            last_error = error
+            if once:
+                raise typer.Exit(code=1) from exc
         if once:
+            if any(unresolved) or result["retry"] or result["failed"]:
+                raise typer.Exit(code=1)
             return
         sleep_for = max(0.0, interval - (time.monotonic() - started))
         time.sleep(sleep_for)

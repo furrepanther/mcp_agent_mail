@@ -228,6 +228,7 @@ def test_async_file_lock_destructor_is_safe_during_module_teardown(tmp_path, mon
 @pytest.mark.asyncio
 async def test_failed_sends_do_not_create_identities_or_approve_contacts(isolated_env, monkeypatch):
     from sqlalchemy import select
+
     from mcp_agent_mail.db import get_session
     from mcp_agent_mail.models import Agent, AgentLink
 
@@ -244,7 +245,7 @@ async def test_failed_sends_do_not_create_identities_or_approve_contacts(isolate
         async with get_session() as session:
             agents_before = (await session.execute(select(Agent.id, Agent.name).order_by(Agent.id))).all()
         for dest in ("RedStone", "RedStone@/tmp/destination", "BlueLake", "BlueLake@/tmp/destination") * 2:
-            with pytest.raises(ToolError, match="(Unable to send message|Contact approval required)"):
+            with pytest.raises(ToolError, match=r"(Unable to send message|Contact approval required)"):
                 await client.call_tool("send_message", {
                     "project_key": "/home/Antigravity", "sender_name": "PurpleCanyon", "sender_token": token,
                     "to": [dest], "subject": "retry", "body_md": "test", "auto_contact_if_blocked": True,
@@ -326,10 +327,19 @@ async def test_outbound_flush_blocks_missing_peer_token(isolated_env, monkeypatc
         ):
             monkeypatch.delenv(name, raising=False)
         result = await app_module._flush_bridge_deliveries_once(limit=1)
+        unchanged = await app_module._flush_bridge_deliveries_once(limit=1)
+        assert calls == []
+        monkeypatch.setenv("AGENT_MAIL_BRIDGE_PEER_TOKEN_PRIMUS", TOKEN)
+        recovered = await app_module._flush_bridge_deliveries_once(limit=1)
 
     assert result["blocked"] == 1
+    assert result["blocked_total"] == 1
     assert result["delivered"] == 0
-    assert calls == []
+    assert unchanged["processed"] == 0
+    assert unchanged["blocked_total"] == 1
+    assert recovered["delivered"] == 1
+    assert recovered["blocked_total"] == 0
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio
@@ -375,7 +385,10 @@ async def test_flush_uses_one_verified_peer_token_per_attempt(isolated_env, monk
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("bad_receipt", [{}, {"id": True}, {"id": {"id": 42}}, {"id": []}, {"id": "   "}, {"id": -1}])
+@pytest.mark.parametrize("bad_receipt", [
+    {}, {"id": True}, {"id": {"id": 42}}, {"id": []}, {"id": "   "}, {"id": -1},
+    {"id": 42, "duplicate": "false"},
+])
 async def test_unreachable_peer_retries_same_delivery_then_recovers(isolated_env, monkeypatch, bad_receipt):
     configure(monkeypatch)
     server = build_mcp_server()
@@ -1027,3 +1040,118 @@ async def test_historical_pending_contact_does_not_send_another_intro(isolated_e
         assert again["intro_message_id"] is None
         async with app_module.get_session() as session:
             assert (await session.execute(app_module.select(app_module.Message.id))).scalar_one() == first["intro_message_id"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cross_project", [False, True])
+async def test_auto_approval_requires_explicit_target_token_even_when_session_bound(isolated_env, monkeypatch, cross_project):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    async with Client(server) as client:
+        requester_token = await setup(client)
+        target_project = "/target-project" if cross_project else "/home/Antigravity"
+        if cross_project:
+            await client.call_tool("ensure_project", {"human_key": target_project})
+        target = await client.call_tool(
+            "register_agent",
+            {"project_key": target_project, "program": "workx", "model": "local-test", "name": "TealEagle"},
+        )
+        args = {
+            "project_key": "/home/Antigravity",
+            "requester": "PurpleCanyon",
+            "target": "TealEagle",
+            "auto_accept": True,
+            "requester_registration_token": requester_token,
+        }
+        if cross_project:
+            args["to_project"] = target_project
+        for token in (None, "incorrect-token"):
+            with pytest.raises(ToolError, match="target_registration_token"):
+                await client.call_tool("macro_contact_handshake", {**args, "target_registration_token": token})
+        async with app_module.get_session() as session:
+            links = (await session.execute(app_module.select(app_module.AgentLink))).scalars().all()
+            assert links == []
+        events = tool_rows(await client.call_tool(
+            "list_agent_mail_operational_events",
+            {"project_key": "/home/Antigravity", "event_kind": "contact_handshake", "status": "active"},
+        ))
+        assert events and events[0]["target_agent"] == "TealEagle"
+        approved = await client.call_tool(
+            "macro_contact_handshake", {**args, "target_registration_token": target.data["registration_token"]}
+        )
+        assert approved.data["status"] == "approved"
+
+
+@pytest.mark.asyncio
+async def test_existing_repairman_can_exchange_local_mail_without_becoming_bridge_owner(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    server = build_mcp_server()
+    async with Client(server) as client:
+        owner_token = await setup(client)
+        project = await app_module._get_project_by_identifier("/home/Antigravity")
+        async with app_module.get_session() as session:
+            session.add(app_module.Agent(
+                project_id=project.id,
+                name="mister-fixit",
+                program="repairman",
+                model="local-test",
+                contact_policy="open",
+                registration_token="existing-repairman-token",
+            ))
+            await session.commit()
+        await client.call_tool("set_contact_policy", {
+            "project_key": project.human_key, "agent_name": "PurpleCanyon", "policy": "open",
+            "registration_token": owner_token,
+        })
+        local = await client.call_tool("send_message", {
+            "project_key": project.human_key, "sender_name": "PurpleCanyon", "sender_token": owner_token,
+            "to": ["mister-fixit"], "subject": "Repair request", "body_md": "Local repairman test.",
+        })
+        assert local.data["count"] == 1
+        reply = await client.call_tool("send_message", {
+            "project_key": project.human_key, "sender_name": "mister-fixit",
+            "sender_token": "existing-repairman-token", "to": ["PurpleCanyon"],
+            "subject": "Repair result", "body_md": "Local repairman reply.",
+        })
+        assert reply.data["count"] == 1
+        with pytest.raises(app_module.BridgeIdentityError, match="Local bridge owner"):
+            app_module.validate_local_owner("mister-fixit", app_module.configured_contract())
+
+
+@pytest.mark.asyncio
+async def test_remote_notification_failures_are_durable_and_separate_from_delivery(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    responses = iter((
+        {"id": 101, "notification_state": "failed"},
+        {"id": 102, "notification_state": "delivered"},
+        {"id": 103},
+        {"id": 104, "notification_state": {"status": "failed"}},
+    ))
+
+    async def peer_response(**_kwargs):
+        return next(responses)
+
+    monkeypatch.setattr(app_module, "_call_bridge_peer_tool", peer_response)
+    async with Client(build_mcp_server()) as client:
+        await setup(client)
+        for index, expected_state, expected_unconfirmed in (
+            (1, "failed", 1), (2, "delivered", 1), (3, "unknown", 2), (4, "unknown", 3),
+        ):
+            sent = await client.call_tool("send_message", {
+                "project_key": "/home/Antigravity", "sender_name": "PurpleCanyon",
+                "to": ["RoseStone@Primus"], "subject": f"Notification {index}",
+                "body_md": f"Durable delivery {index}",
+            })
+            bridge_id = sent.data["bridge_deliveries"][0]["bridge_id"]
+            result = await app_module._flush_bridge_deliveries_once(dest_host="Primus", limit=1)
+            assert result["delivered"] == 1
+            assert result["remote_notification_unconfirmed_total"] == expected_unconfirmed
+            row = result["results"][0]
+            assert row["bridge_id"] == bridge_id
+            assert row["remote_notification_state"] == expected_state
+            async with app_module.get_session() as session:
+                stored = (await session.execute(app_module.select(app_module.AgentMailBridgeDelivery).where(
+                    app_module.AgentMailBridgeDelivery.bridge_id == bridge_id
+                ))).scalar_one()
+                assert stored.status == "delivered"
+                assert stored.remote_notification_state == expected_state
