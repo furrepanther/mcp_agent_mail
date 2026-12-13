@@ -2,7 +2,7 @@
 
 When a task includes source-file changes, make refreshing from `origin` the first repository action; do not fetch solely for docs/config-only work:
 
-1. Run `git fetch origin --prune --tags`, then inspect `git status`, `git fsck --full`, and divergence from the tracked branch.
+1. Run `git fetch origin --prune --tags`, then inspect `git status`, `git fsck --full`, and divergence from the tracked branch. If no usable `origin` exists, record the blocker before continuing.
 2. If `origin` has commits we do not have, preserve every local modification first (commit or an equivalent recoverable patch), update the clean base, and merge the preserved local commits back into the refreshed checkout.
 3. Never discard, overwrite, or silently reset local source changes while refreshing. Resolve conflicts deliberately in favor of retaining local behavior, then run the affected tests and review the resulting diff.
 4. Record the resulting commit IDs and verification evidence before continuing with normal work.
