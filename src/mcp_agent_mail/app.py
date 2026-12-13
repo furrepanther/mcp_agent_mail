@@ -2285,6 +2285,26 @@ def _bridge_outbound_peer_token(host_key: str) -> str:
     return ""
 
 
+def _bridge_local_owner_identity() -> str:
+    """Return the configured local owner identity used by the peer bridge."""
+    return os.getenv("AGENT_MAIL_OWNER_IDENTITY", "").strip()
+
+
+def _bridge_peer_recipient_identity() -> str:
+    """Return the canonical identity on the remote peer, when pinned."""
+    return os.getenv("AGENT_MAIL_PEER_RECIPIENT_IDENTITY", "").strip()
+
+
+def _redact_bridge_secrets(text: str, *, peer_host_key: str) -> str:
+    """Remove configured peer tokens before errors are persisted or logged."""
+    redacted = str(text or "")
+    for env_name in _bridge_peer_token_env_names(peer_host_key):
+        secret = os.getenv(env_name, "").strip()
+        if secret:
+            redacted = redacted.replace(secret, "[REDACTED]")
+    return redacted[:2048]
+
+
 def _parse_mcp_tool_payload(raw_text: str) -> Any:
     raw = str(raw_text or "").strip()
     if not raw:
@@ -2303,6 +2323,8 @@ def _parse_mcp_tool_payload(raw_text: str) -> Any:
     result = payload.get("result")
     if not isinstance(result, dict):
         return result
+    if result.get("isError") is True:
+        raise RuntimeError("MCP peer reported a tool error")
     structured = result.get("structuredContent")
     if structured is not None:
         if isinstance(structured, dict) and "result" in structured:
@@ -4259,6 +4281,52 @@ async def _upsert_remote_identity_record(
         return identity
 
 
+async def _validate_bridge_recipient_configuration(
+    remote_recipients: Sequence[dict[str, str]],
+) -> None:
+    """Reject unconfigured or drifting routes before a source message is written."""
+    if not remote_recipients:
+        return
+    await ensure_schema()
+    async with get_session() as session:
+        for recipient in remote_recipients:
+            host_key = str(recipient.get("host_key", "") or "").strip()
+            agent_name = str(recipient.get("agent_name", "") or "").strip()
+            if not host_key or not agent_name:
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "A bridge recipient requires a non-empty host and agent identity.",
+                    recoverable=True,
+                )
+            peer_result = await session.execute(
+                select(AgentMailPeer).where(func.lower(AgentMailPeer.host_key) == host_key.lower())
+            )
+            peer = peer_result.scalars().first()
+            if peer is None or not peer.enabled:
+                raise ToolExecutionError(
+                    "BRIDGE_PEER_UNAVAILABLE",
+                    f"Bridge peer '{host_key}' is not configured and enabled; no source message was written.",
+                    recoverable=True,
+                    data={"dest_host": host_key, "dest_agent": agent_name},
+                )
+            expected_peer_recipient = _bridge_peer_recipient_identity()
+            if expected_peer_recipient and agent_name.casefold() != expected_peer_recipient.casefold():
+                raise ToolExecutionError(
+                    "BRIDGE_RECIPIENT_IDENTITY_MISMATCH",
+                    f"Bridge recipient must be the configured peer identity '{expected_peer_recipient}'.",
+                    recoverable=False,
+                    data={"dest_host": host_key, "dest_agent": agent_name},
+                )
+            dest_project_key = str(recipient.get("dest_project_key", "") or peer.project_key or "").strip()
+            if not dest_project_key:
+                raise ToolExecutionError(
+                    "BRIDGE_PEER_PROJECT_NOT_CONFIGURED",
+                    f"Bridge peer '{host_key}' has no destination project; no blank-project delivery was queued.",
+                    recoverable=True,
+                    data={"dest_host": host_key, "dest_agent": agent_name},
+                )
+
+
 async def _queue_bridge_deliveries(
     *,
     local_message_id: int | None,
@@ -4333,19 +4401,54 @@ async def _queue_bridge_deliveries(
             host_key = recipient["host_key"].strip()
             agent_name = recipient["agent_name"].strip()
             dest_project_key = str(recipient.get("dest_project_key", "") or "").strip()
+            if not host_key or not agent_name:
+                raise ToolExecutionError(
+                    "INVALID_ARGUMENT",
+                    "A bridge recipient requires a non-empty host and agent identity.",
+                    recoverable=True,
+                )
+            peer_result = await session.execute(
+                select(AgentMailPeer).where(func.lower(AgentMailPeer.host_key) == host_key.lower())
+            )
+            peer = peer_result.scalars().first()
+            if peer is None or not peer.enabled:
+                raise ToolExecutionError(
+                    "BRIDGE_PEER_UNAVAILABLE",
+                    f"Bridge peer '{host_key}' is not configured and enabled; no delivery was queued.",
+                    recoverable=True,
+                    data={"dest_host": host_key, "dest_agent": agent_name},
+                )
+            expected_peer_recipient = _bridge_peer_recipient_identity()
+            if expected_peer_recipient and agent_name.casefold() != expected_peer_recipient.casefold():
+                raise ToolExecutionError(
+                    "BRIDGE_RECIPIENT_IDENTITY_MISMATCH",
+                    f"Bridge recipient must be the configured peer identity '{expected_peer_recipient}'.",
+                    recoverable=False,
+                    data={"dest_host": host_key, "dest_agent": agent_name},
+                )
+            if not dest_project_key:
+                dest_project_key = str(peer.project_key or "").strip()
+            if not dest_project_key:
+                raise ToolExecutionError(
+                    "BRIDGE_PEER_PROJECT_NOT_CONFIGURED",
+                    f"Bridge peer '{host_key}' has no destination project; no blank-project delivery was queued.",
+                    recoverable=True,
+                    data={"dest_host": host_key, "dest_agent": agent_name},
+                )
             identity_result = await session.execute(
                 select(AgentMailRemoteIdentity).where(
                     func.lower(AgentMailRemoteIdentity.host_key) == host_key.lower(),
                     func.lower(AgentMailRemoteIdentity.agent_name) == agent_name.lower(),
-                    AgentMailRemoteIdentity.remote_project_key == "",
+                    AgentMailRemoteIdentity.remote_project_key == dest_project_key,
                 )
             )
             identity = identity_result.scalars().first()
+            outbound_peer_token = _bridge_outbound_peer_token(host_key)
             if identity is None:
                 identity = AgentMailRemoteIdentity(
                     host_key=host_key,
                     agent_name=agent_name,
-                    remote_project_key="",
+                    remote_project_key=dest_project_key,
                     status="discovered",
                 )
             identity.last_seen_ts = now
@@ -4371,7 +4474,8 @@ async def _queue_bridge_deliveries(
                     attestation_version=source_version,
                     message_revision=source_revision,
                     supersedes_message_id=source_supersedes,
-                    status="queued",
+                    status="queued" if outbound_peer_token else "blocked",
+                    last_error="" if outbound_peer_token else "outbound peer authentication token is not configured",
                     created_ts=now,
                     updated_ts=now,
                 )
@@ -4427,6 +4531,9 @@ async def _flush_bridge_deliveries_once(
             .outerjoin(Message, Message.id == AgentMailBridgeDelivery.local_message_id)
             .where(AgentMailBridgeDelivery.status.in_([*list(wanted_statuses), "sending"]))
             .order_by(
+                # Unchanged blocked rows must not crowd eligible work out of
+                # the bounded candidate window.
+                case((AgentMailBridgeDelivery.status == "blocked", 1), else_=0),
                 case(
                     (func.lower(Message.importance).in_(["urgent", "high"]), 0),
                     (func.lower(Message.importance).in_(["normal", "routine", "medium"]), 1),
@@ -4544,7 +4651,20 @@ async def _flush_bridge_deliveries_once(
                 results.append({**_bridge_delivery_dict(current), "transport_state": "blocked"})
                 processed += 1
                 continue
-            remote_project_key = current.dest_project_key.strip() or peer.project_key.strip()
+            peer_token = _bridge_outbound_peer_token(peer.host_key)
+            if not peer_token:
+                blocked_error = "outbound peer authentication token is not configured"
+                if current.status == "blocked" and current.last_error == blocked_error:
+                    continue
+                current.status = "blocked"
+                current.last_error = blocked_error
+                current.updated_ts = now
+                session.add(current)
+                await session.commit()
+                results.append({**_bridge_delivery_dict(current), "transport_state": "blocked"})
+                processed += 1
+                continue
+            remote_project_key = current.dest_project_key.strip()
             if not remote_project_key:
                 blocked_error = "destination project_key is not configured"
                 if current.status == "blocked" and current.last_error == blocked_error:
@@ -4623,9 +4743,7 @@ async def _flush_bridge_deliveries_once(
                     "supersedes_message_id": snapshot_supersedes,
                 }
             )
-        peer_token = _bridge_outbound_peer_token(peer_host_key)
-        if peer_token:
-            args["peer_token"] = peer_token
+        args["peer_token"] = peer_token
 
         try:
             remote_payload = await _call_bridge_peer_tool(
@@ -4634,11 +4752,17 @@ async def _flush_bridge_deliveries_once(
                 arguments=args,
                 timeout_s=timeout_s,
             )
-            remote_message_id = ""
-            duplicate = False
-            if isinstance(remote_payload, dict):
-                remote_message_id = str(remote_payload.get("id") or "")
-                duplicate = bool(remote_payload.get("duplicate"))
+            if not isinstance(remote_payload, dict):
+                raise RuntimeError("bridge peer returned no valid message receipt")
+            raw_remote_id = remote_payload.get("id")
+            if isinstance(raw_remote_id, bool) or not isinstance(raw_remote_id, (str, int)):
+                raise RuntimeError("bridge peer returned no valid message receipt")
+            remote_message_id = str(raw_remote_id).strip()
+            if not remote_message_id.isascii() or not remote_message_id.isdecimal() or int(remote_message_id) < 1:
+                raise RuntimeError("bridge peer returned no valid message receipt")
+            duplicate = remote_payload.get("duplicate", False)
+            if not isinstance(duplicate, bool):
+                raise RuntimeError("bridge peer returned an invalid duplicate receipt flag")
             async with get_session() as session:
                 current_result = await session.execute(
                     select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery.id)
@@ -4661,7 +4785,14 @@ async def _flush_bridge_deliveries_once(
             result_payload.update({"transport_state": "delivered", "duplicate": duplicate})
             results.append(result_payload)
         except Exception as exc:
-            error_text = str(exc)[:2048]
+            error_text = _redact_bridge_secrets(str(exc), peer_host_key=peer_host_key)
+            logger.warning(
+                "Bridge delivery attempt failed; bridge_id=%s dest_host=%s attempt=%s error_type=%s",
+                bridge_id,
+                peer_host_key,
+                attempt_count,
+                type(exc).__name__,
+            )
             async with get_session() as session:
                 current_result = await session.execute(
                     select(AgentMailBridgeDelivery).where(AgentMailBridgeDelivery.id == delivery.id)
@@ -4682,7 +4813,22 @@ async def _flush_bridge_deliveries_once(
             results.append(result_payload)
         processed += 1
 
+    # The per-run results deliberately skip unchanged blocked rows.  Publish
+    # outstanding totals too, so an idle flush cannot look like a clean queue.
+    async with get_session() as session:
+        unresolved_stmt = select(AgentMailBridgeDelivery.status, func.count()).where(
+            AgentMailBridgeDelivery.status.in_(["blocked", "failed"])
+        )
+        if dest_host:
+            unresolved_stmt = unresolved_stmt.where(
+                func.lower(AgentMailBridgeDelivery.dest_host) == dest_host.strip().lower()
+            )
+        unresolved_rows = (await session.execute(unresolved_stmt.group_by(AgentMailBridgeDelivery.status))).all()
+        unresolved = {str(status): int(count) for status, count in unresolved_rows}
+
     summary = {
+        "blocked_total": unresolved.get("blocked", 0),
+        "failed_total": unresolved.get("failed", 0),
         "processed": processed,
         "delivered": sum(1 for item in results if item.get("transport_state") == "delivered"),
         "blocked": sum(1 for item in results if item.get("transport_state") == "blocked"),
@@ -5796,9 +5942,10 @@ def build_mcp_server() -> FastMCP:
         *,
         token_param: str,
         action: str,
+        require_explicit_token: bool = False,
     ) -> Agent:
         agent = await _get_agent(project, agent_name)
-        if _session_is_bound_to_agent(ctx, project, agent):
+        if not require_explicit_token and _session_is_bound_to_agent(ctx, project, agent):
             _bind_session_agent(ctx, project, agent)
             return agent
 
@@ -7705,6 +7852,7 @@ def build_mcp_server() -> FastMCP:
         remote_bridge_recipients.extend(remote_to)
         remote_bridge_recipients.extend(remote_cc)
         remote_bridge_recipients.extend(remote_bcc)
+        await _validate_bridge_recipient_configuration(remote_bridge_recipients)
         if not to and not cc and not bcc and not remote_bridge_recipients:
             raise ToolExecutionError(
                 "RECIPIENT_NOT_FOUND",
@@ -7954,7 +8102,7 @@ def build_mcp_server() -> FastMCP:
                 ]
                 attempted: list[str] = []
                 # Respect explicit flag or server default ergonomics
-                effective_auto_contact: bool = bool(auto_contact_if_blocked or getattr(settings_local, "messaging_auto_handshake_on_block", True))
+                effective_auto_contact: bool = bool(auto_contact_if_blocked or getattr(settings_local, "messaging_auto_handshake_on_block", False))
                 if effective_auto_contact:
                     try:
                         from fastmcp.tools.tool import FunctionTool
@@ -7969,8 +8117,9 @@ def build_mcp_server() -> FastMCP:
                                         "requester": sender.name,
                                         "target": nm,
                                         "reason": "auto-handshake by send_message",
-                                        "auto_accept": True,
+                                        "auto_accept": False,
                                         "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
+                                        "register_if_missing": False,
                                         "format": "json",
                                     }
                                 )
@@ -8024,7 +8173,7 @@ def build_mcp_server() -> FastMCP:
                             f"`request_contact(project_key={project_expr}, from_agent={sender_expr}, "
                             f"to_agent={target_expr})` or run "
                             f"`macro_contact_handshake(project_key={project_expr}, requester={sender_expr}, "
-                            f"target={target_expr}, auto_accept=True)`."
+                            f"target={target_expr}, target_registration_token=...)`."
                         ),
                         "Alternatively, send your message inside a recent thread that already includes them by reusing its thread_id.",
                     ]
@@ -8050,7 +8199,7 @@ def build_mcp_server() -> FastMCP:
                                         "project_key": project.human_key,
                                         "requester": sender.name,
                                         "target": blocked_recipients[0],
-                                        "auto_accept": True,
+                                        "auto_accept": False,
                                         "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
                                     },
                                 }
@@ -8258,7 +8407,7 @@ def build_mcp_server() -> FastMCP:
 
             if unknown_local or unknown_external:
                 # Auto-register missing local recipients if enabled
-                if getattr(settings_local, "messaging_auto_register_recipients", True):
+                if getattr(settings_local, "messaging_auto_register_recipients", False):
                     # Best effort: try to register any unknown local recipients with sane defaults
                     newly_registered: set[str] = set()
                     for missing in list(unknown_local):
@@ -8283,7 +8432,7 @@ def build_mcp_server() -> FastMCP:
                 # Attempt cross-project handshakes for unknown external recipients if allowed
                 attempted_external: list[str] = []
                 try:
-                    effective_auto_contact = bool(auto_contact_if_blocked or getattr(settings_local, "messaging_auto_handshake_on_block", True))
+                    effective_auto_contact = bool(auto_contact_if_blocked or getattr(settings_local, "messaging_auto_handshake_on_block", False))
                     if effective_auto_contact and unknown_external:
                         from fastmcp.tools.tool import FunctionTool
                         handshake = cast(FunctionTool, cast(Any, macro_contact_handshake))
@@ -8304,9 +8453,9 @@ def build_mcp_server() -> FastMCP:
                                             "target": nm,
                                             "to_project": target_proj.human_key or target_proj.slug,
                                             "reason": "auto-handshake by send_message",
-                                            "auto_accept": True,
+                                            "auto_accept": False,
                                             "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
-                                            "register_if_missing": True,
+                                            "register_if_missing": False,
                                             "format": "json",
                                         }
                                     )
@@ -8417,9 +8566,9 @@ def build_mcp_server() -> FastMCP:
                                             "requester": sender.name,
                                             "target": nm,
                                             "to_project": label,
-                                            "auto_accept": True,
+                                            "auto_accept": False,
                                             "ttl_seconds": int(settings_local.contact_auto_ttl_seconds),
-                                            "register_if_missing": True,
+                                            "register_if_missing": False,
                                         },
                                     }
                                 )
@@ -8541,7 +8690,9 @@ def build_mcp_server() -> FastMCP:
                 return {"error": maybe_payload["error"]}
         result: dict[str, Any] = {"deliveries": deliveries, "count": len(deliveries), "verified_sender": verified_sender}
         if bridge_deliveries:
-            result["remote_delivery_state"] = "queued_remote"
+            result["remote_delivery_state"] = (
+                "blocked_remote" if any(item.get("status") == "blocked" for item in bridge_deliveries) else "queued_remote"
+            )
             result["bridge_deliveries"] = bridge_deliveries
         # Back-compat: expose top-level attachments when a single local delivery exists
         if len(deliveries) == 1:
@@ -8723,7 +8874,6 @@ def build_mcp_server() -> FastMCP:
         format: Optional[str] = None,
     ) -> dict[str, Any]:
         """Receive a message from a trusted peer while preserving remote provenance."""
-        project = await _get_project_by_identifier(project_key)
         if isinstance(to, str):
             to = [to]
         if not to or any(not isinstance(item, str) or not item.strip() for item in to):
@@ -8736,6 +8886,49 @@ def build_mcp_server() -> FastMCP:
                 "INVALID_ARGUMENT",
                 "source_host and source_agent are required.",
                 recoverable=True,
+            )
+        if not source_project_key:
+            raise ToolExecutionError(
+                "BRIDGE_SOURCE_PROJECT_REQUIRED",
+                "source_project_key is required for every inbound bridge delivery.",
+                recoverable=False,
+            )
+        owner_identity = _bridge_local_owner_identity()
+        if not owner_identity:
+            raise ToolExecutionError(
+                "BRIDGE_IDENTITY_CONFIGURATION_MISSING",
+                "AGENT_MAIL_OWNER_IDENTITY must name the existing local owner before bridge receive is enabled.",
+                recoverable=False,
+            )
+        if any(item.strip().casefold() != owner_identity.casefold() for item in to):
+            raise ToolExecutionError(
+                "BRIDGE_RECIPIENT_IDENTITY_MISMATCH",
+                f"Inbound bridge messages may be addressed only to the configured local owner '{owner_identity}'.",
+                recoverable=False,
+                data={"configured_owner": owner_identity, "recipients": [item.strip() for item in to]},
+            )
+        expected_peer_identity = _bridge_peer_recipient_identity()
+        if expected_peer_identity and source_agent.casefold() != expected_peer_identity.casefold():
+            raise ToolExecutionError(
+                "BRIDGE_SOURCE_IDENTITY_MISMATCH",
+                f"Inbound bridge sender does not match the configured peer identity '{expected_peer_identity}'.",
+                recoverable=False,
+                data={"source_host": source_host, "source_agent": source_agent},
+            )
+        if bridge_agent_name and bridge_agent_name.strip().casefold() != owner_identity.casefold():
+            raise ToolExecutionError(
+                "BRIDGE_IDENTITY_CONFIGURATION_MISMATCH",
+                "bridge_agent_name cannot override the configured local owner identity.",
+                recoverable=False,
+            )
+        project = await _get_project_by_identifier(project_key)
+        bridge_agent = await _find_agent_optional(project, owner_identity)
+        if bridge_agent is None:
+            raise ToolExecutionError(
+                "BRIDGE_OWNER_NOT_REGISTERED",
+                f"Configured bridge owner '{owner_identity}' is not registered in the target project.",
+                recoverable=False,
+                data={"project_key": project.human_key, "owner_identity": owner_identity},
             )
         (
             normalized_attestation_version,
@@ -8776,47 +8969,45 @@ def build_mcp_server() -> FastMCP:
                 select(AgentMailPeer).where(func.lower(AgentMailPeer.host_key) == source_host.lower())
             )
             peer = peer_result.scalars().first()
-            if (
-                peer is not None
-                and peer.auth_token_hash
-                and (
-                    not peer_token
-                    or not hmac.compare_digest(_hash_bridge_token(peer_token), peer.auth_token_hash)
+            if peer is None:
+                raise ToolExecutionError(
+                    "AUTHENTICATION_REQUIRED",
+                    "Inbound bridge host is not configured as a trusted peer.",
+                    recoverable=False,
+                    data={"source_host": source_host},
                 )
-            ):
+            if not peer.enabled:
+                raise ToolExecutionError(
+                    "BRIDGE_PEER_DISABLED",
+                    "Inbound bridge peer is disabled.",
+                    recoverable=False,
+                    data={"source_host": source_host},
+                )
+            if not peer.auth_token_hash:
+                raise ToolExecutionError(
+                    "BRIDGE_PEER_AUTH_NOT_CONFIGURED",
+                    "Inbound bridge peer has no configured authentication token; delivery refused.",
+                    recoverable=False,
+                    data={"source_host": source_host},
+                )
+            if not peer_token or not hmac.compare_digest(_hash_bridge_token(peer_token), peer.auth_token_hash):
                 raise ToolExecutionError(
                     "AUTHENTICATION_REQUIRED",
                     "Invalid or missing peer_token for bridge_receive_message.",
                     recoverable=True,
+                    data={"source_host": source_host},
                 )
             if dedupe_key:
                 assert dedupe_scope is not None
-                if normalized_attestation_version == 0 and not source_project_key:
-                    legacy_candidates = await _find_legacy_bridge_duplicates_without_source_project(
-                        session,
-                        project_id=project.id,
-                        dedupe_key=dedupe_key,
-                        source_host=source_host,
-                        source_agent=source_agent,
-                    )
-                    if len(legacy_candidates) > 1:
-                        raise ToolExecutionError(
-                            "BRIDGE_DEDUPE_PROVENANCE_AMBIGUOUS",
-                            "Legacy bridge retry omits source_project_key and matches multiple provenance records.",
-                            recoverable=False,
-                            data={"bridge_dedupe_id": dedupe_key},
-                        )
-                    existing_message = legacy_candidates[0] if legacy_candidates else None
-                else:
-                    existing_message = await _find_inbound_bridge_duplicate(
-                        session,
-                        project_id=project.id,
-                        dedupe_key=dedupe_key,
-                        dedupe_scope=dedupe_scope,
-                        source_host=source_host,
-                        source_agent=source_agent,
-                        source_project_key=source_project_key,
-                    )
+                existing_message = await _find_inbound_bridge_duplicate(
+                    session,
+                    project_id=project.id,
+                    dedupe_key=dedupe_key,
+                    dedupe_scope=dedupe_scope,
+                    source_host=source_host,
+                    source_agent=source_agent,
+                    source_project_key=source_project_key,
+                )
                 if existing_message is not None:
                     return _bridge_duplicate_payload_or_error(
                         existing_message,
@@ -8867,22 +9058,13 @@ def build_mcp_server() -> FastMCP:
                         supersedes_message_id=normalized_supersedes,
                     )
 
+        recipient_map = await _get_agents_batch(project, [item.strip() for item in to])
         await _upsert_remote_identity_record(
             host_key=source_host,
             agent_name=source_agent,
             remote_project_key=source_project_key,
             status="active",
         )
-        local_bridge_agent_name = bridge_agent_name or os.getenv("AGENT_MAIL_BRIDGE_AGENT_NAME", "AmberGrove")
-        bridge_agent = await _get_or_create_agent(
-            project,
-            local_bridge_agent_name,
-            "agent-mail-bridge",
-            "bridge",
-            f"Bridge receiver for {source_host}",
-            settings,
-        )
-        recipient_map = await _get_agents_batch(project, [item.strip() for item in to])
         recipients = [(recipient_map[item.strip()], "to") for item in to]
         try:
             message = await _create_message(
@@ -8910,7 +9092,7 @@ def build_mcp_server() -> FastMCP:
                 supersedes_message_id=normalized_supersedes,
                 derive_revision=False,
             )
-        except IntegrityError as exc:
+        except IntegrityError:
             # A concurrent retry can pass the first lookup before another
             # transaction commits.  Re-read the scoped row and make identical
             # retries idempotent; propagate every unrelated constraint error.
@@ -8934,32 +9116,15 @@ def build_mcp_server() -> FastMCP:
                     supersedes_message_id=normalized_supersedes,
                 )
             async with get_session() as session:
-                if normalized_attestation_version == 0 and not source_project_key:
-                    legacy_candidates = await _find_legacy_bridge_duplicates_without_source_project(
-                        session,
-                        project_id=project.id,
-                        dedupe_key=dedupe_key,
-                        source_host=source_host,
-                        source_agent=source_agent,
-                    )
-                    if len(legacy_candidates) > 1:
-                        raise ToolExecutionError(
-                            "BRIDGE_DEDUPE_PROVENANCE_AMBIGUOUS",
-                            "Legacy bridge retry omits source_project_key and matches multiple provenance records.",
-                            recoverable=False,
-                            data={"bridge_dedupe_id": dedupe_key},
-                        ) from exc
-                    existing_message = legacy_candidates[0] if legacy_candidates else None
-                else:
-                    existing_message = await _find_inbound_bridge_duplicate(
-                        session,
-                        project_id=project.id,
-                        dedupe_key=dedupe_key,
-                        dedupe_scope=dedupe_scope,
-                        source_host=source_host,
-                        source_agent=source_agent,
-                        source_project_key=source_project_key,
-                    )
+                existing_message = await _find_inbound_bridge_duplicate(
+                    session,
+                    project_id=project.id,
+                    dedupe_key=dedupe_key,
+                    dedupe_scope=dedupe_scope,
+                    source_host=source_host,
+                    source_agent=source_agent,
+                    source_project_key=source_project_key,
+                )
             if existing_message is None:
                 if revision_scope is None:
                     raise
@@ -9260,6 +9425,7 @@ def build_mcp_server() -> FastMCP:
         remote_bridge_recipients.extend(remote_to)
         remote_bridge_recipients.extend(remote_cc)
         remote_bridge_recipients.extend(remote_bcc)
+        await _validate_bridge_recipient_configuration(remote_bridge_recipients)
         if external_sender_host and external_sender_name:
             bridged_reply_recipients = [
                 recipient
@@ -9480,7 +9646,9 @@ def build_mcp_server() -> FastMCP:
         primary_payload["deliveries"] = deliveries
         primary_payload["count"] = len(deliveries)
         if bridge_deliveries:
-            primary_payload["remote_delivery_state"] = "queued_remote"
+            primary_payload["remote_delivery_state"] = (
+                "blocked_remote" if any(item.get("status") == "blocked" for item in bridge_deliveries) else "queued_remote"
+            )
             primary_payload["bridge_deliveries"] = bridge_deliveries
         if len(deliveries) == 1:
             attachments = base_payload.get("attachments") if isinstance(base_payload, dict) else None
@@ -9507,7 +9675,7 @@ def build_mcp_server() -> FastMCP:
         ttl_seconds: int = 7 * 24 * 3600,
         registration_token: Optional[str] = None,
         # Optional quality-of-life flags; ignored by clients that don't pass them
-        register_if_missing: bool = True,
+        register_if_missing: bool = False,
         program: Optional[str] = None,
         model: Optional[str] = None,
         task_description: Optional[str] = None,
@@ -10336,7 +10504,7 @@ def build_mcp_server() -> FastMCP:
         agent_name: Optional[str] = None,
         registration_token: Optional[str] = None,
         task_description: str = "",
-        register_if_missing: bool = True,
+        register_if_missing: bool = False,
         include_examples: bool = True,
         inbox_limit: int = 10,
         include_inbox_bodies: bool = False,
@@ -10496,7 +10664,7 @@ def build_mcp_server() -> FastMCP:
         # Aliases for compatibility
         agent_name: Optional[str] = None,
         to_agent: Optional[str] = None,
-        register_if_missing: bool = True,
+        register_if_missing: bool = False,
         program: Optional[str] = None,
         model: Optional[str] = None,
         task_description: Optional[str] = None,
@@ -10554,8 +10722,24 @@ def build_mcp_server() -> FastMCP:
                 },
             )
 
-        # Fast path: for same-project auto-accept handshakes (used heavily by send_message),
-        # approve the AgentLink directly without generating extra "intro" messages.
+        # An auto-approval must prove the target's consent, even when this
+        # session has previously authenticated as multiple agents.  Validate
+        # before creating a pending request so an invalid target token leaves
+        # no partial handshake or newly registered identity behind.
+        if auto_accept:
+            approval_project = await _get_project_by_identifier(target_project_key or project_key)
+            await _authenticate_agent(
+                ctx,
+                approval_project,
+                real_target,
+                target_registration_token,
+                token_param="target_registration_token",
+                action="macro_contact_handshake target approval",
+                require_explicit_token=True,
+            )
+
+        # Fast path: for same-project auto-accept handshakes, approve the link
+        # directly without generating extra "intro" messages.
         if auto_accept and not target_project_key and not (welcome_subject and welcome_body):
             project = await _get_project_by_identifier(project_key)
             a = await _authenticate_agent(
@@ -10566,31 +10750,15 @@ def build_mcp_server() -> FastMCP:
                 token_param="requester_registration_token",
                 action="macro_contact_handshake requester approval",
             )
-            try:
-                b = await _authenticate_agent(
-                    ctx,
-                    project,
-                    real_target,
-                    target_registration_token,
-                    token_param="target_registration_token",
-                    action="macro_contact_handshake target approval",
-                )
-            except (NoResultFound, ToolExecutionError) as exc:
-                is_not_found = isinstance(exc, NoResultFound) or (
-                    isinstance(exc, ToolExecutionError) and exc.error_type == "NOT_FOUND"
-                )
-                if is_not_found and register_if_missing and validate_agent_name_format(real_target):
-                    settings = get_settings()
-                    b = await _get_or_create_agent(
-                        project,
-                        real_target,
-                        program or "unknown",
-                        model or "unknown",
-                        task_description or "",
-                        settings,
-                    )
-                else:
-                    raise
+            b = await _authenticate_agent(
+                ctx,
+                project,
+                real_target,
+                target_registration_token,
+                token_param="target_registration_token",
+                action="macro_contact_handshake target approval",
+                require_explicit_token=True,
+            )
 
             if ttl_seconds < 60:
                 await ctx.info(

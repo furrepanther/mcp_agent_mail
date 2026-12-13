@@ -3594,6 +3594,8 @@ def _parse_bridge_mcp_response(raw_text: str) -> Any:
     result = payload.get("result")
     if not isinstance(result, dict):
         return result
+    if result.get("isError") is True:
+        raise RuntimeError("local Agent Mail reported a tool error")
     structured = result.get("structuredContent")
     if structured is not None:
         if isinstance(structured, dict) and "result" in structured:
@@ -3675,6 +3677,8 @@ def mail_bridge_transport_loop(
 ) -> None:
     """Continuously push queued cross-system bridge deliveries to peers."""
     interval = max(1.0, min(300.0, float(interval_s)))
+    last_unresolved: tuple[int, int] | None = None
+    last_error: str | None = None
     while True:
         started = time.monotonic()
         try:
@@ -3690,11 +3694,28 @@ def mail_bridge_transport_loop(
                 },
                 timeout_s + 5.0,
             )
-            if not isinstance(result, dict) or int(result.get("processed", 0) or 0) > 0:
+            if not isinstance(result, dict):
+                raise RuntimeError("bridge flush returned no structured status")
+            for field in ("processed", "blocked_total", "failed_total", "retry", "failed"):
+                value = result.get(field)
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise RuntimeError(f"bridge flush returned invalid or missing {field}")
+            unresolved = (result["blocked_total"], result["failed_total"])
+            changed = unresolved != last_unresolved and (any(unresolved) or bool(last_unresolved and any(last_unresolved)))
+            if result["processed"] > 0 or changed or last_error is not None:
                 console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "result": result})
+            last_unresolved = unresolved
+            last_error = None
         except Exception as exc:
-            console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "error": str(exc)})
+            error = f"{type(exc).__name__}: {exc}"
+            if error != last_error:
+                console.print_json(data={"ts": datetime.now(timezone.utc).isoformat(), "error": error})
+            last_error = error
+            if once:
+                raise typer.Exit(code=1) from exc
         if once:
+            if any(unresolved) or result["retry"] or result["failed"]:
+                raise typer.Exit(code=1)
             return
         sleep_for = max(0.0, interval - (time.monotonic() - started))
         time.sleep(sleep_for)

@@ -730,8 +730,17 @@ class AsyncFileLock:
             _ACTIVE_LOCK_INSTANCES[id(self)] = self
 
     def __del__(self) -> None:
-        with _LOCK_INSTANCES_GUARD:
-            _ACTIVE_LOCK_INSTANCES.pop(id(self), None)
+        # Module globals can be cleared before instances are finalized during
+        # interpreter shutdown. Telemetry cleanup must never raise from __del__.
+        guard = globals().get("_LOCK_INSTANCES_GUARD")
+        instances = globals().get("_ACTIVE_LOCK_INSTANCES")
+        if guard is None or instances is None:
+            return
+        try:
+            with guard:
+                instances.pop(id(self), None)
+        except Exception:
+            return
 
     def _force_close_fd(self) -> bool:
         """Force-close the underlying SoftFileLock file descriptor if still open.

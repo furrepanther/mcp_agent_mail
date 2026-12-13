@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 
+import mcp_agent_mail.storage as storage_module
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.config import get_settings
 from mcp_agent_mail.storage import AsyncFileLock
@@ -123,3 +124,14 @@ async def test_async_file_lock_recovers_stale(tmp_path, monkeypatch):
     # Metadata should be cleaned up after release
     assert not metadata_path.exists()
     assert not lock_path.exists()
+
+
+def test_async_file_lock_finalizer_is_safe_during_module_shutdown(tmp_path, monkeypatch):
+    lock = AsyncFileLock(tmp_path / ".archive.lock")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(storage_module, "_LOCK_INSTANCES_GUARD", None)
+        patcher.setattr(storage_module, "_ACTIVE_LOCK_INSTANCES", None)
+        lock.__del__()
+
+    lock.__del__()
