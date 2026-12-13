@@ -6480,7 +6480,7 @@ def build_mcp_server() -> FastMCP:
     ) -> Agent:
         # A supplied credential must be checked even if this session has
         # previously authenticated as the same agent.
-        if not require_explicit_token and not provided_token and _session_is_bound_to_agent(ctx, project, agent):
+        if not require_explicit_token and provided_token is None and _session_is_bound_to_agent(ctx, project, agent):
             _bind_session_agent(ctx, project, agent)
             return agent
 

@@ -1065,7 +1065,7 @@ async def test_auto_approval_requires_explicit_target_token_even_when_session_bo
         }
         if cross_project:
             args["to_project"] = target_project
-        for token in (None, "incorrect-token"):
+        for token in (None, "", "incorrect-token"):
             with pytest.raises(ToolError, match="target_registration_token"):
                 await client.call_tool("macro_contact_handshake", {**args, "target_registration_token": token})
         async with app_module.get_session() as session:
@@ -1155,3 +1155,15 @@ async def test_remote_notification_failures_are_durable_and_separate_from_delive
                 ))).scalar_one()
                 assert stored.status == "delivered"
                 assert stored.remote_notification_state == expected_state
+
+
+@pytest.mark.asyncio
+async def test_bound_session_does_not_bypass_an_explicit_empty_token(isolated_env, monkeypatch):
+    configure(monkeypatch)
+    async with Client(build_mcp_server()) as client:
+        token = await setup(client)
+        args = {"project_key": "/home/Antigravity", "agent_name": "PurpleCanyon", "policy": "open"}
+        with pytest.raises(ToolError, match="registration_token"):
+            await client.call_tool("set_contact_policy", {**args, "registration_token": ""})
+        result = await client.call_tool("set_contact_policy", {**args, "registration_token": token})
+        assert result.data["policy"] == "open"
