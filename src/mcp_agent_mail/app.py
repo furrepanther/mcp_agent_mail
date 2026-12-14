@@ -2334,7 +2334,7 @@ def _is_local_bridge_host(host_key: str) -> bool:
     return normalized in aliases
 
 
-def _split_bridge_recipient(candidate: str) -> tuple[str | None, str | None]:
+def _split_bridge_recipient(candidate: str) -> tuple[str | None, str]:
     text = (candidate or "").strip()
     if not text or "@" not in text:
         return None, text

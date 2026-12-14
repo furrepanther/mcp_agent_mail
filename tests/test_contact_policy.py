@@ -199,7 +199,7 @@ async def test_macro_contact_handshake_welcome(isolated_env):
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "GreenCastle"},
         )
-        await client.call_tool(
+        target = await client.call_tool(
             "register_agent",
             {"project_key": "Backend", "program": "codex", "model": "gpt-5", "name": "BlueLake"},
         )
@@ -212,6 +212,7 @@ async def test_macro_contact_handshake_welcome(isolated_env):
                 "target": "BlueLake",
                 "reason": "let's sync",
                 "auto_accept": True,
+                "target_registration_token": target.data["registration_token"],
                 "welcome_subject": "Welcome",
                 "welcome_body": "nice to meet you",
             },
@@ -273,7 +274,7 @@ async def test_send_message_supports_at_address(isolated_env):
             "register_agent",
             {"project_key": backend, "program": "codex", "model": "gpt-5", "name": "BlueLake"},
         )
-        await client.call_tool(
+        target = await client.call_tool(
             "register_agent",
             {"project_key": frontend, "program": "codex", "model": "gpt-5", "name": "PinkDog"},
         )
@@ -286,6 +287,7 @@ async def test_send_message_supports_at_address(isolated_env):
                 "target": "PinkDog",
                 "to_project": frontend,
                 "auto_accept": True,
+                "target_registration_token": target.data["registration_token"],
             },
         )
 
