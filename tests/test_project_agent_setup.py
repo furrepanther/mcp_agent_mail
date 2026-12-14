@@ -28,6 +28,7 @@ from sqlalchemy import text
 from sqlmodel import select
 
 from mcp_agent_mail.app import ToolExecutionError, _get_agent, _get_agents_batch, build_mcp_server
+from mcp_agent_mail.config import clear_settings_cache
 from mcp_agent_mail.db import get_session
 from mcp_agent_mail.models import Project
 
@@ -144,6 +145,64 @@ async def test_ensure_project_is_idempotent(isolated_env):
         db_project = await get_project_from_db("/test/setup/idem")
         assert db_project is not None, "Project should exist"
         assert db_project["id"] == first_id
+
+
+@pytest.mark.asyncio
+async def test_canonical_project_key_migrates_case_alias_without_losing_mail(isolated_env, monkeypatch):
+    """A pinned key updates the existing slug row and preserves its messages."""
+    monkeypatch.delenv("PROJECT_IDENTITY_CANONICAL_KEY", raising=False)
+    clear_settings_cache()
+    server = build_mcp_server()
+    old_key = "/home/Antigravity"
+    canonical_key = "/home/antigravity"
+
+    async with Client(server) as client:
+        old_project = await client.call_tool("ensure_project", {"human_key": old_key})
+        project_id = old_project.data["id"]
+        assert old_project.data["human_key"] == old_key
+
+        await client.call_tool(
+            "register_agent",
+            {"project_key": old_key, "program": "test", "model": "test", "name": "BlueLake"},
+        )
+        sent = await client.call_tool(
+            "send_message",
+            {
+                "project_key": old_key,
+                "sender_name": "BlueLake",
+                "to": ["BlueLake"],
+                "subject": "canonical identity migration preserves mail",
+                "body_md": "This message must remain attached to the same project row.",
+            },
+        )
+        message_id = sent.data["deliveries"][0]["payload"]["id"]
+
+        monkeypatch.setenv("PROJECT_IDENTITY_CANONICAL_KEY", canonical_key)
+        clear_settings_cache()
+        migrated = await client.call_tool("ensure_project", {"human_key": canonical_key})
+        assert migrated.data["id"] == project_id
+        assert migrated.data["human_key"] == canonical_key
+
+        # A stale uppercase caller cannot change the row back after migration.
+        stale_alias = await client.call_tool("ensure_project", {"human_key": old_key})
+        assert stale_alias.data["id"] == project_id
+        assert stale_alias.data["human_key"] == canonical_key
+
+    assert await get_project_from_db(old_key) is None
+    current_project = await get_project_from_db(canonical_key)
+    assert current_project is not None
+    assert current_project["id"] == project_id
+
+    async with get_session() as session:
+        message_row = (
+            await session.execute(
+                text("SELECT project_id, subject FROM messages WHERE id = :message_id"),
+                {"message_id": message_id},
+            )
+        ).first()
+        assert message_row == (project_id, "canonical identity migration preserves mail")
+        project_count = (await session.execute(text("SELECT COUNT(*) FROM projects"))).scalar_one()
+        assert project_count == 1
 
 
 @pytest.mark.asyncio

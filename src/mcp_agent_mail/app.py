@@ -3220,13 +3220,45 @@ async def _ensure_project(human_key: str) -> Project:
     # realpath() which follows symlinks and can collapse unrelated projects
     # onto the same DB row (see GitHub issue #126).
     human_key = os.path.normpath(human_key)
+    configured_canonical_key = get_settings().project_identity_canonical_key
+    canonical_key = os.path.normpath(configured_canonical_key) if configured_canonical_key else ""
     slug = _compute_project_slug(human_key)
+    canonical_slug = _compute_project_slug(canonical_key) if canonical_key else ""
+    is_pinned_project = bool(canonical_key and slug == canonical_slug)
+
+    if is_pinned_project:
+        if human_key.casefold() != canonical_key.casefold():
+            raise ValueError(
+                f"Project key {human_key!r} collides with the configured canonical project slug "
+                f"but is not a case-only alias of {canonical_key!r}."
+            )
+        if human_key != canonical_key:
+            logger.warning(
+                "Agent Mail project key used noncanonical casing; normalizing to the pinned key %s",
+                canonical_key,
+            )
+        human_key = canonical_key
+
     for attempt in range(6):
         try:
             async with get_session() as session:
                 result = await session.execute(select(Project).where(Project.slug == slug))
                 project = result.scalars().first()
                 if project:
+                    stored_key = os.path.normpath(project.human_key)
+                    if is_pinned_project and stored_key != canonical_key:
+                        if stored_key.casefold() != canonical_key.casefold():
+                            raise ValueError(
+                                f"Stored project key {stored_key!r} conflicts with configured canonical "
+                                f"key {canonical_key!r}; refusing to merge project identities."
+                            )
+                        project.human_key = canonical_key
+                        await session.commit()
+                        await session.refresh(project)
+                        logger.info(
+                            "Migrated Agent Mail project key in place for slug %s; project ID and mail rows preserved",
+                            slug,
+                        )
                     return project
                 project = Project(slug=slug, human_key=human_key)
                 session.add(project)

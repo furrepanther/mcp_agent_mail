@@ -184,6 +184,7 @@ class Settings:
     # Identity preferences (phase 1: read-only; behavior remains 'dir' unless features enabled)
     project_identity_mode: str  # "dir" | "git-remote" | "git-common-dir" | "git-toplevel"
     project_identity_remote: str  # e.g., "origin"
+    project_identity_canonical_key: str
     http: HttpSettings
     database: DatabaseSettings
     storage: StorageSettings
@@ -420,6 +421,10 @@ def get_settings() -> Settings:
             return v
         return "coerce"
 
+    project_identity_canonical_key = _decouple_config("PROJECT_IDENTITY_CANONICAL_KEY", default="").strip()
+    if project_identity_canonical_key and not Path(project_identity_canonical_key).is_absolute():
+        raise ValueError("PROJECT_IDENTITY_CANONICAL_KEY must be an absolute path")
+
     return Settings(
         environment=environment,
         # Gate: allow either legacy WORKTREES_ENABLED or new GIT_IDENTITY_ENABLED to enable features
@@ -429,6 +434,7 @@ def get_settings() -> Settings:
         ),
         project_identity_mode=_decouple_config("PROJECT_IDENTITY_MODE", default="dir").strip().lower(),
         project_identity_remote=_decouple_config("PROJECT_IDENTITY_REMOTE", default="origin").strip(),
+        project_identity_canonical_key=project_identity_canonical_key,
         http=http_settings,
         database=database_settings,
         storage=storage_settings,
