@@ -29,7 +29,7 @@ _CONTRACTS = {
         peer_host="Primus",
         local_owner="PurpleCanyon",
         peer_owner="RoseStone",
-        local_project="/home/Antigravity",
+        local_project="/home/antigravity",
         peer_project="/home/antigravity",
     ),
     "primus": BridgeContract(
@@ -38,7 +38,7 @@ _CONTRACTS = {
         local_owner="RoseStone",
         peer_owner="PurpleCanyon",
         local_project="/home/antigravity",
-        peer_project="/home/Antigravity",
+        peer_project="/home/antigravity",
     ),
 }
 
@@ -162,7 +162,8 @@ def resolve_message_provenance(
     return author, mailbox
 
 
-def validate_local_project(project_key: str, contract: BridgeContract) -> None:
+def validate_local_project(project_key: str, _contract: BridgeContract) -> None:
+    """Reject missing local provenance while allowing project-scoped mailboxes."""
     normalized = str(project_key or "").strip()
     if not normalized:
         raise BridgeIdentityError(
@@ -171,10 +172,44 @@ def validate_local_project(project_key: str, contract: BridgeContract) -> None:
         )
 
 
-def validate_peer_project(project_key: str, contract: BridgeContract) -> None:
+def validate_peer_project(project_key: str, _contract: BridgeContract) -> None:
+    """Reject missing remote provenance; it may refer to any peer project."""
     normalized = str(project_key or "").strip()
     if not normalized:
         raise BridgeIdentityError(
             "BRIDGE_PEER_PROJECT_REQUIRED",
             "A non-empty peer project key is required; refusing blank-project delivery.",
+        )
+
+
+def validate_peer_route_project(project_key: str, contract: BridgeContract) -> None:
+    """Require the configured peer route to target its canonical mailbox."""
+    normalized = str(project_key or "").strip()
+    if not normalized:
+        raise BridgeIdentityError(
+            "BRIDGE_PEER_PROJECT_REQUIRED",
+            "A non-empty peer project key is required; refusing blank-project delivery.",
+        )
+    if normalized != contract.peer_project:
+        raise BridgeIdentityError(
+            "BRIDGE_PEER_PROJECT_MISMATCH",
+            f"BRIDGE_PEER_PROJECT_MISMATCH: peer route must target canonical key {contract.peer_project!r}; "
+            f"received {normalized!r}.",
+        )
+
+
+def validate_peer_delivery_project(project_key: str, contract: BridgeContract) -> None:
+    """Allow scoped provenance, but reject case-only aliases of the canonical route.
+
+    A configured peer route must use the one canonical project key. Authenticated
+    inbound messages and their replies may carry other project keys as provenance.
+    A case-only variant of the canonical key is never a distinct valid project.
+    """
+    normalized = str(project_key or "").strip()
+    validate_peer_project(normalized, contract)
+    if normalized.casefold() == contract.peer_project.casefold() and normalized != contract.peer_project:
+        raise BridgeIdentityError(
+            "BRIDGE_PEER_PROJECT_MISMATCH",
+            f"BRIDGE_PEER_PROJECT_MISMATCH: case-drifted peer project {normalized!r}; "
+            f"canonical key is {contract.peer_project!r}.",
         )

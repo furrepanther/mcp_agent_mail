@@ -33,7 +33,7 @@ async def setup():
         })
         await client.call_tool("upsert_bridge_peer", {
             "host_key": "Datacube", "api_url": "http://127.0.0.1:1/api/",
-            "project_key": "/home/Antigravity", "auth_token": os.environ["TEST_PEER_TOKEN"],
+            "project_key": "/home/antigravity", "auth_token": os.environ["TEST_PEER_TOKEN"],
             "bridge_protocol_version": 1,
         })
 
@@ -71,16 +71,16 @@ async def test_real_candidate_peer_recovery_authentication_and_deduplication(iso
     child = None
     try:
         async with Client(app_module.build_mcp_server()) as client:
-            await client.call_tool("ensure_project", {"human_key": "/home/Antigravity"})
+            await client.call_tool("ensure_project", {"human_key": "/home/antigravity"})
             await client.call_tool("register_agent", {
-                "project_key": "/home/Antigravity", "program": "workx", "model": "local-test", "name": "PurpleCanyon",
+                "project_key": "/home/antigravity", "program": "workx", "model": "local-test", "name": "PurpleCanyon",
             })
             await client.call_tool("upsert_bridge_peer", {
                 "host_key": "Primus", "api_url": api_url, "project_key": "/home/antigravity",
                 "auth_token": TEST_TOKEN, "bridge_protocol_version": 1,
             })
             sent = await client.call_tool("send_message", {
-                "project_key": "/home/Antigravity", "sender_name": "PurpleCanyon", "to": ["RoseStone@Primus"],
+                "project_key": "/home/antigravity", "sender_name": "PurpleCanyon", "to": ["RoseStone@Primus"],
                 "subject": "Isolated real peer recovery", "body_md": "Authenticated receiver canary.",
             })
             bridge_id = sent.data["bridge_deliveries"][0]["bridge_id"]

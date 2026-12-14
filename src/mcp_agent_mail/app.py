@@ -50,8 +50,10 @@ from .bridge_identity import (
     validate_local_owner,
     validate_local_project,
     validate_message_agent,
+    validate_peer_delivery_project,
     validate_peer_host,
     validate_peer_project,
+    validate_peer_route_project,
 )
 from .db import (
     ensure_schema,
@@ -4951,6 +4953,37 @@ async def _waiting_bridge_peer_readiness(dest_host: str, timeout_s: float) -> di
     return readiness
 
 
+async def _authenticated_remote_project_origin_exists(
+    session: Any,
+    *,
+    message: Message,
+    peer: AgentMailPeer,
+    delivery: AgentMailBridgeDelivery,
+    remote_project_key: str,
+) -> bool:
+    """Prove a non-default destination belongs to this authenticated reply thread."""
+    thread_key = str(message.thread_id or "").strip()
+    if not thread_key:
+        return False
+    thread_match = [Message.thread_id == thread_key]
+    if thread_key.isdecimal():
+        thread_match.append(
+            _sa_and(Message.id == int(thread_key), Message.external_thread_id.is_(None))
+        )
+    result = await session.execute(
+        _sa_select(Message.id)
+        .where(
+            Message.project_id == message.project_id,
+            func.lower(Message.external_sender_host) == peer.host_key.lower(),
+            func.lower(Message.external_sender_name) == delivery.dest_agent.lower(),
+            Message.external_project_key == remote_project_key,
+            _sa_or(*thread_match),
+        )
+        .limit(1)
+    )
+    return result.scalar_one_or_none() is not None
+
+
 async def _flush_bridge_deliveries_once(
     *,
     dest_host: str = "",
@@ -5079,8 +5112,19 @@ async def _flush_bridge_deliveries_once(
                 if current.source_host.strip().casefold() != contract.local_host.casefold():
                     raise BridgeIdentityError("BRIDGE_SOURCE_HOST_MISMATCH", "Queued source host differs from local host.")
                 validate_peer_host(peer.host_key, contract)
-                validate_peer_project(peer.project_key, contract)
-                validate_peer_project(remote_project_key, contract)
+                validate_peer_route_project(peer.project_key, contract)
+                validate_peer_delivery_project(remote_project_key, contract)
+                if remote_project_key != peer.project_key and not await _authenticated_remote_project_origin_exists(
+                    session,
+                    message=message,
+                    peer=peer,
+                    delivery=current,
+                    remote_project_key=remote_project_key,
+                ):
+                    raise BridgeIdentityError(
+                        "BRIDGE_PEER_PROJECT_UNATTESTED",
+                        "A non-default peer project requires matching authenticated remote reply provenance.",
+                    )
                 validate_local_project(current.source_project_key, contract)
                 validate_message_agent(current.dest_agent, role="recipient")
                 _validate_bridge_api_url(peer.api_url)
@@ -9034,7 +9078,7 @@ def build_mcp_server() -> FastMCP:
             contract = configured_contract()
             validate_local_owner(os.getenv("AGENT_MAIL_AGENT", ""), contract)
             validate_peer_host(host_key, contract)
-            validate_peer_project(project_key, contract)
+            validate_peer_route_project(project_key, contract)
             _validate_bridge_api_url(api_url)
         except BridgeIdentityError as exc:
             raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
@@ -9184,9 +9228,16 @@ def build_mcp_server() -> FastMCP:
             except Exception:
                 logger.exception("bridge.receive_failure_audit_failed", extra={"code": code})
 
-        rejection_code = None if project_key.strip() else "BRIDGE_LOCAL_PROJECT_REQUIRED"
+        local_project_key = str(project_key or "").strip()
+        rejection_code = None if local_project_key else "BRIDGE_LOCAL_PROJECT_REQUIRED"
         try:
-            project = await _get_project_by_identifier(project_key)
+            if not local_project_key:
+                raise ToolExecutionError(
+                    "BRIDGE_LOCAL_PROJECT_REQUIRED",
+                    "A non-empty local project key is required; refusing blank-project delivery.",
+                    recoverable=False,
+                )
+            project = await _get_project_by_identifier(local_project_key)
             if isinstance(to, str):
                 to = [to]
             if not to or any(not isinstance(item, str) or not item.strip() for item in to):
@@ -9288,7 +9339,8 @@ def build_mcp_server() -> FastMCP:
                 )
             else:
                 try:
-                    validate_peer_project(peer.project_key, contract)
+                    validate_peer_route_project(peer.project_key, contract)
+                    validate_peer_delivery_project(source_project_key, contract)
                 except BridgeIdentityError as exc:
                     peer_error = (exc.code, type(exc).__name__, str(exc))
             if peer_error is None:
