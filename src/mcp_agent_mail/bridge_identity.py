@@ -163,18 +163,30 @@ def resolve_message_provenance(
 
 
 def validate_local_project(project_key: str, contract: BridgeContract) -> None:
-    """Require the canonical local Agent Mail project before alias lookup."""
+    """Reject blank projects and paths that drift into the old home spelling.
+
+    Agent Mail supports project-scoped delivery. The process identity and peer
+    route are pinned to the canonical home by the bridge contract, while other
+    project identifiers remain valid. A path rooted under the canonical home
+    must use the exact canonical key so case drift cannot create a second
+    mailbox namespace.
+    """
     normalized = str(project_key or "").strip()
     if not normalized:
         raise BridgeIdentityError(
             "BRIDGE_LOCAL_PROJECT_REQUIRED",
             "A non-empty local project key is required for bridge delivery.",
         )
-    if normalized != contract.local_project:
+    canonical = contract.local_project.rstrip("/")
+    folded = normalized.casefold()
+    canonical_folded = canonical.casefold()
+    if normalized != contract.local_project and (
+        folded == canonical_folded or folded.startswith(canonical_folded + "/")
+    ):
         raise BridgeIdentityError(
             "BRIDGE_LOCAL_PROJECT_MISMATCH",
-            f"Local bridge project must be the canonical key {contract.local_project!r}; "
-            f"received {normalized!r}.",
+            f"Local project uses a case-drifted or nested canonical-home path; "
+            f"use the exact key {contract.local_project!r} or a separate project identifier.",
         )
 
 

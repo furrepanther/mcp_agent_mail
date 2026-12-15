@@ -174,7 +174,6 @@ async def test_bad_peer_token_is_audited_and_creates_no_remote_identity(isolated
         ({"source_project_key": "/home/Antigravity"}, "BRIDGE_PEER_PROJECT_MISMATCH"),
         ({"project_key": ""}, "BRIDGE_LOCAL_PROJECT_REQUIRED"),
         ({"project_key": "/home/Antigravity"}, "BRIDGE_LOCAL_PROJECT_MISMATCH"),
-        ({"project_key": "/home/other-project"}, "BRIDGE_LOCAL_PROJECT_MISMATCH"),
     ],
 )
 async def test_bridge_receive_rejects_retired_owner_and_invalid_peer_projects(

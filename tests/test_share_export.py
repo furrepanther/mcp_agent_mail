@@ -734,6 +734,28 @@ def test_verify_viewer_vendor_assets():
     share._verify_viewer_vendor_assets()
 
 
+def test_copy_viewer_assets_excludes_python_bytecode_caches(monkeypatch, tmp_path: Path) -> None:
+    package_root = tmp_path / "package"
+    source_tree = package_root / "viewer_assets"
+    cache_dir = source_tree / "nested" / "__pycache__"
+    cache_dir.mkdir(parents=True)
+    (package_root / "share.py").touch()
+    (source_tree / "vendor_manifest.json").write_text(
+        json.dumps({"vendor": {"files": {}}}), encoding="utf-8"
+    )
+    (source_tree / "viewer.js").write_text("window.viewer = true;", encoding="utf-8")
+    (source_tree / "nested" / "module.pyc").write_bytes(b"compiled module")
+    (cache_dir / "module.cpython-314.pyc").write_bytes(b"cached module")
+    monkeypatch.setattr(share, "__file__", str(package_root / "share.py"))
+
+    output_dir = tmp_path / "bundle"
+    share.copy_viewer_assets(output_dir)
+
+    assert (output_dir / "viewer" / "viewer.js").is_file()
+    assert not (output_dir / "viewer" / "nested" / "module.pyc").exists()
+    assert not (output_dir / "viewer" / "nested" / "__pycache__").exists()
+
+
 def test_maybe_chunk_database_rejects_zero_chunk_size(tmp_path: Path) -> None:
     snapshot = _build_snapshot(tmp_path)
     output_dir = tmp_path / "bundle"

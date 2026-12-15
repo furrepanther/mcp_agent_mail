@@ -1,8 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
-import time
 from pathlib import Path
 
 import pytest
@@ -10,6 +8,7 @@ from fastmcp import Client
 
 from mcp_agent_mail import config as _config
 from mcp_agent_mail.app import build_mcp_server
+from mcp_agent_mail.storage import AsyncFileLock, ensure_archive
 from mcp_agent_mail.utils import slugify
 
 
@@ -99,18 +98,14 @@ async def test_tooling_recent_filters(isolated_env):
 async def test_tooling_locks_resource(isolated_env):
     server = build_mcp_server()
     settings = _config.get_settings()
-    storage_root = Path(settings.storage.root).expanduser().resolve()
-    storage_root.mkdir(parents=True, exist_ok=True)
-    lock_path = storage_root / ".archive.lock"
-    lock_path.touch()
-    metadata_path = storage_root / ".archive.lock.owner.json"
-    # Use current process PID and recent timestamp so lock is not considered stale
-    # (heal_archive_locks runs at server startup and would remove stale locks)
-    metadata_path.write_text(json.dumps({"pid": os.getpid(), "created_ts": time.time()}), encoding="utf-8")
+    archive = await ensure_archive(settings, "tooling-lock-test")
+    lock = AsyncFileLock(archive.lock_path)
 
-    async with Client(server) as client:
+    async with lock, Client(server) as client:
         blocks = await client.read_resource("resource://tooling/locks")
         assert blocks
         payload = json.loads(blocks[0].text or "{}")
-        assert payload.get("summary", {}).get("total") == 1
-        assert any(item.get("path") == str(lock_path) for item in payload.get("locks", []))
+        rows = [item for item in payload.get("locks", []) if item.get("path") == str(archive.lock_path)]
+        assert len(rows) == 1
+        assert rows[0].get("kernel_locked") is True
+        assert payload.get("summary", {}).get("active", 0) >= 1

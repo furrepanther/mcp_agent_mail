@@ -26,10 +26,18 @@ async def test_macro_contact_handshake_welcome_failure_nonfatal(isolated_env, mo
     async with Client(server) as client:
         await client.call_tool("ensure_project", {"human_key": "/backend"})
         await client.call_tool("register_agent", {"project_key": "Backend", "program": "p", "model": "m", "name": "RedStone"})
-        await client.call_tool("register_agent", {"project_key": "Backend", "program": "p", "model": "m", "name": "WhiteCat"})
+        target = await client.call_tool("register_agent", {"project_key": "Backend", "program": "p", "model": "m", "name": "WhiteCat"})
         result = await client.call_tool(
             "macro_contact_handshake",
-            {"project_key": "Backend", "requester": "RedStone", "target": "WhiteCat", "auto_accept": True, "welcome_subject": "Hi", "welcome_body": "Welcome"},
+            {
+                "project_key": "Backend",
+                "requester": "RedStone",
+                "target": "WhiteCat",
+                "auto_accept": True,
+                "target_registration_token": target.data["registration_token"],
+                "welcome_subject": "Hi",
+                "welcome_body": "Welcome",
+            },
         )
         assert "request" in result.data and "response" in result.data
 

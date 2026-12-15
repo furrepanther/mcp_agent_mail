@@ -39,12 +39,18 @@ def test_both_hosts_reject_case_drifted_peer_route_project(host_key):
 
 
 @pytest.mark.parametrize("host_key", ["Datacube", "Primus"])
-@pytest.mark.parametrize("project_key", ["/home/Antigravity", "/home/other-project"])
-def test_both_hosts_reject_noncanonical_local_project_before_alias_lookup(host_key, project_key):
+@pytest.mark.parametrize("project_key", ["/home/Antigravity", "/home/Antigravity/runtime", "/home/antigravity/runtime"])
+def test_both_hosts_reject_case_drifted_or_nested_canonical_home_project(host_key, project_key):
     with pytest.raises(BridgeIdentityError) as raised:
         validate_local_project(project_key, configured_contract(host_key))
 
     assert raised.value.code == "BRIDGE_LOCAL_PROJECT_MISMATCH"
+
+
+@pytest.mark.parametrize("host_key", ["Datacube", "Primus"])
+@pytest.mark.parametrize("project_key", ["/home/alpha", "/home/beta", "Backend"])
+def test_both_hosts_preserve_separate_project_scoped_mailboxes(host_key, project_key):
+    validate_local_project(project_key, configured_contract(host_key))
 
 
 @pytest.mark.parametrize(

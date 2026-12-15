@@ -1897,7 +1897,13 @@ def copy_viewer_assets(output_dir: Path) -> None:
         # tampered/stale vendored asset in the source tree was copied into the
         # export (and later SRI-hashed) without ever being checked.
         _verify_viewer_vendor_assets(source_tree)
-        for src_path in sorted(p for p in source_tree.rglob("*") if p.is_file()):
+        for src_path in sorted(
+            p
+            for p in source_tree.rglob("*")
+            if p.is_file()
+            and "__pycache__" not in p.relative_to(source_tree).parts
+            and p.suffix != ".pyc"
+        ):
             rel = src_path.relative_to(source_tree)
             dest = viewer_root / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
@@ -1911,9 +1917,13 @@ def copy_viewer_assets(output_dir: Path) -> None:
 
     def _walk(node: Any, relative: Path) -> None:
         for child in node.iterdir():
+            if child.name == "__pycache__":
+                continue
             child_relative = relative / child.name
             if child.is_dir():
                 _walk(child, child_relative)
+            elif child.name.endswith(".pyc"):
+                continue
             else:
                 destination = viewer_root / child_relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
