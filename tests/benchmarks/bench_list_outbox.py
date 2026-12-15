@@ -31,6 +31,26 @@ async def test_bench_list_outbox(bench_factory):
             )
             recipient_names.append(agent_result["name"])
 
+        for recipient_name in recipient_names:
+            await harness.call_tool(
+                "request_contact",
+                {
+                    "project_key": harness.project_key,
+                    "from_agent": harness.agent_name,
+                    "to_agent": recipient_name,
+                },
+            )
+            approval = await harness.call_tool(
+                "respond_contact",
+                {
+                    "project_key": harness.project_key,
+                    "to_agent": recipient_name,
+                    "from_agent": harness.agent_name,
+                    "accept": True,
+                },
+            )
+            assert approval["approved"] is True
+
         for i in range(message_count):
             await harness.call_tool(
                 "send_message",
@@ -64,7 +84,12 @@ async def test_bench_list_outbox(bench_factory):
             tool="outbox_resource",
             iterations=iterations,
             seed=seed,
-            dataset={"message_count": message_count, "message_size": message_size, "recipients": 3},
+            dataset={
+                "message_count": message_count,
+                "message_size": message_size,
+                "recipients": 3,
+                "limit": 100,
+            },
             operation=operation,
             warmup=2,
         )

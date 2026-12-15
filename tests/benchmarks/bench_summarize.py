@@ -27,6 +27,29 @@ async def test_bench_summarize_thread(bench_factory):
         )
         agent_b = agent_result["name"]
 
+        for from_agent, to_agent in (
+            (harness.agent_name, agent_b),
+            (agent_b, harness.agent_name),
+        ):
+            await harness.call_tool(
+                "request_contact",
+                {
+                    "project_key": harness.project_key,
+                    "from_agent": from_agent,
+                    "to_agent": to_agent,
+                },
+            )
+            approval = await harness.call_tool(
+                "respond_contact",
+                {
+                    "project_key": harness.project_key,
+                    "to_agent": to_agent,
+                    "from_agent": from_agent,
+                    "accept": True,
+                },
+            )
+            assert approval["approved"] is True
+
         for i in range(message_count):
             sender = harness.agent_name if i % 2 == 0 else agent_b
             await harness.call_tool(

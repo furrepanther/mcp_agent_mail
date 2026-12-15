@@ -5,6 +5,7 @@ import os
 import socket
 import sqlite3
 import sys
+from pathlib import Path
 
 import pytest
 from fastmcp import Client
@@ -19,10 +20,15 @@ import asyncio
 import os
 import uvicorn
 from fastmcp import Client
+from pathlib import Path
+import mcp_agent_mail.app as app_module
 from mcp_agent_mail.app import build_mcp_server
 from mcp_agent_mail.db import reset_database_state
 from mcp_agent_mail.storage import clear_repo_cache
 
+expected_source = Path(os.environ["AGENT_MAIL_TEST_SOURCE_ROOT"]).resolve()
+if Path(app_module.__file__).resolve().parents[1] != expected_source:
+    raise RuntimeError("isolated peer did not import the candidate Agent Mail source")
 server = build_mcp_server()
 
 async def setup():
@@ -95,6 +101,11 @@ async def test_real_candidate_peer_recovery_authentication_and_deduplication(iso
             env.update({
                 "DATABASE_URL": f"sqlite+aiosqlite:///{peer_db}",
                 "STORAGE_ROOT": str(peer_storage), "APP_ENVIRONMENT": "test",
+                "AGENT_MAIL_TEST_SOURCE_ROOT": str(Path(__file__).resolve().parents[1] / "src"),
+                "PYTHONPATH": os.pathsep.join(filter(None, (
+                    str(Path(__file__).resolve().parents[1] / "src"),
+                    os.environ.get("PYTHONPATH", ""),
+                ))),
                 "AGENT_MAIL_HOST_KEY": "Primus", "AGENT_MAIL_AGENT": "RoseStone",
                 "AGENT_MAIL_BRIDGE_AGENT_NAME": "RoseStone", "HTTP_BEARER_TOKEN": "",
                 "NOTIFICATIONS_ENABLED": "false", "MEMORY_FABRIC_MIRROR_ENABLED": "false",

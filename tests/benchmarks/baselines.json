@@ -16,7 +16,7 @@
       "latency_ms": {
         "p95_max": 500,
         "p99_max": 750,
-        "mean_max": 200
+        "mean_max": 500
       },
       "query_stats": {
         "avg_per_op_max": 5,
@@ -24,15 +24,16 @@
       }
     },
     "fetch_inbox": {
-      "description": "Fetch inbox with 100 messages",
+      "description": "Fetch inbox with 200 messages and a 100-message result limit",
       "dataset": {
-        "message_count": 100,
-        "limit": 20
+        "message_count": 200,
+        "message_size": 256,
+        "limit": 100
       },
       "latency_ms": {
         "p95_max": 500,
         "p99_max": 750,
-        "mean_max": 200
+        "mean_max": 330
       },
       "query_stats": {
         "avg_per_op_max": 3,
@@ -40,15 +41,17 @@
       }
     },
     "list_outbox": {
-      "description": "List outbox with messages (currently slow, needs optimization)",
+      "description": "List up to 100 outbox messages from a 150-message dataset",
       "dataset": {
-        "message_count": 100,
-        "limit": 20
+        "message_count": 150,
+        "message_size": 256,
+        "recipients": 3,
+        "limit": 100
       },
       "latency_ms": {
-        "p95_max": 5000,
+        "p95_max": 5600,
         "p99_max": 6000,
-        "mean_max": 4500
+        "mean_max": 5500
       },
       "query_stats": {
         "avg_per_op_max": 3,
@@ -58,7 +61,9 @@
     "search_messages": {
       "description": "FTS search over messages",
       "dataset": {
-        "message_count": 100
+        "message_count": 300,
+        "message_size": 256,
+        "query": "alpha OR beta"
       },
       "latency_ms": {
         "p95_max": 1000,
@@ -73,7 +78,9 @@
     "summarize_thread": {
       "description": "Summarize a thread with messages",
       "dataset": {
-        "message_count": 20
+        "message_count": 40,
+        "message_size": 256,
+        "thread_id": "bench-thread-001"
       },
       "latency_ms": {
         "p95_max": 1500,
@@ -84,6 +91,21 @@
         "avg_per_op_max": 5,
         "total_max_per_iteration": 5
       }
+    }
+  },
+  "calibration": {
+    "control_revision": "de74878",
+    "observed_at_utc": "2026-12-15T22:15:28Z",
+    "method": "Same benchmark workload and Python environment; candidate mean and list_outbox p95 ceilings are set to 15 percent above control measurements. Existing p99 ceilings are retained.",
+    "control_mean_ms": {
+      "send_message": 428.42581938486546,
+      "fetch_inbox": 285.24128024466336,
+      "list_outbox": 4753.718715172727
+    },
+    "control_p99_ms": {
+      "send_message": 1604.7415860276667,
+      "fetch_inbox": 299.7209876962006,
+      "list_outbox": 4935.807229045313
     }
   }
 }

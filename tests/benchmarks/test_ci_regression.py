@@ -11,7 +11,9 @@ Usage:
     pytest tests/benchmarks/test_ci_regression.py -v
 
     # Run with benchmarks first (generates fresh results)
-    RUN_BENCHMARKS=1 pytest tests/benchmarks/ -v -m "benchmark or ci_regression"
+    RUN_BENCHMARKS=1 pytest \
+        tests/benchmarks/bench_*.py tests/benchmarks/test_ci_regression.py \
+        -v -m "benchmark or ci_regression"
 
 Environment variables:
     CI_REGRESSION_STRICT: Set to "1" to fail on warnings too (default: errors only)
@@ -76,6 +78,33 @@ def test_baselines_file_valid():
     for tool, config in baselines.get("baselines", {}).items():
         assert "latency_ms" in config, f"Baseline for {tool} missing 'latency_ms'"
         assert "p95_max" in config["latency_ms"], f"Baseline for {tool} missing 'latency_ms.p95_max'"
+
+
+def test_dataset_drift_fails_regression_check():
+    """Reject results measured with a workload different from the calibrated baseline."""
+    report = check_regressions(
+        baselines={
+            "version": 1,
+            "baselines": {
+                "send_message": {
+                    "dataset": {"message_size": 512, "recipients": 1},
+                    "latency_ms": {"p95_max": 500},
+                }
+            },
+        },
+        results={
+            "send_message": {
+                "git_sha": "candidate",
+                "dataset": {"message_size": 1024, "recipients": 1},
+                "latency_ms": {"p95": 1},
+            }
+        },
+    )
+
+    assert len(report.violations) == 1
+    assert report.violations[0].metric == "dataset_mismatch"
+    assert "expected" in report.violations[0].message
+    assert "observed" in report.violations[0].message
 
 
 @pytest.mark.ci_regression

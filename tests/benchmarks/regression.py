@@ -248,6 +248,26 @@ def check_regressions(
             )
             continue
 
+        baseline_dataset = config.get("dataset")
+        result_dataset = result.get("dataset")
+        dataset_matches = baseline_dataset is None or result_dataset == baseline_dataset
+        if not dataset_matches:
+            report.violations.append(
+                RegressionViolation(
+                    benchmark=tool,
+                    metric="dataset_mismatch",
+                    baseline_value=0,
+                    current_value=1,
+                    threshold=0,
+                    severity="error",
+                    message=(
+                        "Benchmark workload differs from its calibrated baseline: "
+                        f"expected {json.dumps(baseline_dataset, sort_keys=True)}, "
+                        f"observed {json.dumps(result_dataset, sort_keys=True)}"
+                    ),
+                )
+            )
+
         # Check latency
         latency_violations = _check_latency_thresholds(tool, config, result)
         for v in latency_violations:
@@ -265,7 +285,7 @@ def check_regressions(
                 report.warnings.append(v)
 
         # Track passed checks
-        if not latency_violations and not query_violations:
+        if dataset_matches and not latency_violations and not query_violations:
             report.passed_checks.append(tool)
 
     return report
