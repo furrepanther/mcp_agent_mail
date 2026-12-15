@@ -12,7 +12,12 @@ Usage:
 
     # Run with benchmarks first (generates fresh results)
     RUN_BENCHMARKS=1 pytest \
-        tests/benchmarks/bench_*.py tests/benchmarks/test_ci_regression.py \
+        tests/benchmarks/bench_send_message.py \
+        tests/benchmarks/bench_fetch_inbox.py \
+        tests/benchmarks/bench_list_outbox.py \
+        tests/benchmarks/bench_search.py \
+        tests/benchmarks/bench_summarize.py \
+        tests/benchmarks/test_ci_regression.py \
         -v -m "benchmark or ci_regression"
 
 Environment variables:
