@@ -15,6 +15,7 @@ import pytest
 from fastmcp import Client
 
 from mcp_agent_mail.app import build_mcp_server
+from mcp_agent_mail import utils as agent_mail_utils
 from mcp_agent_mail.utils import (
     ADJECTIVES,
     NOUNS,
@@ -47,14 +48,20 @@ class TestValidateAgentNameFormat:
             assert validate_agent_name_format(name), f"'{name}' should be valid"
 
     def test_all_adjective_noun_combinations_are_valid(self):
-        """Sample of all possible adjective+noun combinations should be valid."""
-        # Test a representative sample (testing all 4278+ would be slow)
+        """Sample valid pairs pass except names reserved by the bridge contract."""
+        # Test a representative sample (testing all 4278+ would be slow).
+        # A syntactically valid pair may still be unavailable as an identity
+        # when it is a retired owner name or a transport mailbox.
+        reserved_names = {"tealcove", "greenstone", "swiftcat", "ambergrove"}
         sample_adjectives = list(ADJECTIVES)[:10]
         sample_nouns = list(NOUNS)[:10]
         for adj in sample_adjectives:
             for noun in sample_nouns:
                 name = f"{adj}{noun}"
-                assert validate_agent_name_format(name), f"'{name}' should be valid"
+                if name.lower() in reserved_names:
+                    assert not validate_agent_name_format(name), f"'{name}' is reserved by the bridge contract"
+                else:
+                    assert validate_agent_name_format(name), f"'{name}' should be valid"
 
     def test_case_insensitive_validation(self):
         """Validation should be case-insensitive."""
@@ -90,6 +97,10 @@ class TestValidateAgentNameFormat:
         ]
         for name in invalid_names:
             assert not validate_agent_name_format(name), f"'{name}' should be invalid"
+
+    def test_transport_and_retired_names_are_not_local_agent_identities(self):
+        for name in ("TealCove", "GreenStone", "SwiftCat", "AmberGrove"):
+            assert not validate_agent_name_format(name), f"'{name}' must not be issued as a local identity"
 
     def test_empty_string_returns_false(self):
         """Empty string should return False."""
@@ -134,6 +145,20 @@ class TestGenerateAgentName:
         for _ in range(50):  # Generate 50 random names
             name = generate_agent_name()
             assert validate_agent_name_format(name), f"Generated name '{name}' should be valid"
+
+    def test_generator_retries_transport_mailbox_name(self, monkeypatch):
+        choices = iter(("Teal", "Cove", "Blue", "Dog"))
+        monkeypatch.setattr(agent_mail_utils.random, "choice", lambda _values: next(choices))
+        assert generate_agent_name() == "BlueDog"
+
+    @pytest.mark.parametrize(
+        "reserved_pair",
+        (("Purple", "Canyon"), ("Rose", "Stone")),
+    )
+    def test_generator_never_issues_canonical_owner_identities(self, monkeypatch, reserved_pair):
+        choices = iter((*reserved_pair, "Blue", "Dog"))
+        monkeypatch.setattr(agent_mail_utils.random, "choice", lambda _values: next(choices))
+        assert generate_agent_name() == "BlueDog"
 
     def test_generated_names_are_pascalcase(self):
         """Generated names should be in PascalCase format."""
