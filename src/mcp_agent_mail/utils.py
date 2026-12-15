@@ -6,6 +6,8 @@ import random
 import re
 from typing import Iterable, Optional
 
+from .bridge_identity import validate_message_agent
+
 # Agent name word lists - used to generate memorable adjective+noun combinations
 # These lists are designed to provide a large namespace (62 x 69 = 4278 combinations)
 # while keeping names easy to remember, spell, and distinguish.
@@ -179,6 +181,23 @@ _RESERVED_AGENT_NAMES: frozenset[str] = frozenset(
     }
 )
 
+# These names have system-level ownership or transport meaning. They may be
+# valid when supplied by their designated roles, but the random registrar must
+# never issue them as a newly generated local identity.
+_NON_GENERATABLE_AGENT_NAMES: frozenset[str] = frozenset(
+    name.casefold()
+    for name in (
+        "PurpleCanyon",
+        "RoseStone",
+        "TealCove",
+        "AmberGrove",
+        "GreenStone",
+        "SwiftCat",
+        "mister-fixit",
+        "agent-repairman",
+    )
+)
+
 
 def slugify(value: str) -> str:
     """Normalize a human-readable value into a slug."""
@@ -188,10 +207,32 @@ def slugify(value: str) -> str:
 
 
 def generate_agent_name() -> str:
-    """Return a random adjective+noun combination."""
-    adjective = random.choice(tuple(ADJECTIVES))
-    noun = random.choice(tuple(NOUNS))
-    return f"{adjective}{noun}"
+    """Return a valid local identity, excluding retired transport names."""
+    adjectives = tuple(ADJECTIVES)
+    nouns = tuple(NOUNS)
+    for _ in range(64):
+        candidate = f"{random.choice(adjectives)}{random.choice(nouns)}"
+        if (
+            candidate.casefold() not in _NON_GENERATABLE_AGENT_NAMES
+            and validate_agent_name_format(candidate)
+        ):
+            return candidate
+
+    # Keep generation total even if a test or injected RNG repeatedly chooses
+    # reserved combinations. The finite fallback is filtered by the same
+    # identity contract as normal registration.
+    eligible = tuple(
+        f"{adjective}{noun}"
+        for adjective in adjectives
+        for noun in nouns
+        if (
+            f"{adjective}{noun}".casefold() not in _NON_GENERATABLE_AGENT_NAMES
+            and validate_agent_name_format(f"{adjective}{noun}")
+        )
+    )
+    if not eligible:
+        raise RuntimeError("No valid Agent Mail identity remains in the configured name lists.")
+    return random.choice(eligible)
 
 
 def validate_agent_name_format(name: str) -> bool:
@@ -214,9 +255,17 @@ def validate_agent_name_format(name: str) -> bool:
     if not name:
         return False
 
-    # O(1) lookup using pre-built frozenset (vs O(n*m) iteration)
+    # O(1) lookup using pre-built frozenset (vs O(n*m) iteration).
     lowered = name.lower()
-    return lowered in _VALID_AGENT_NAMES or lowered in _RESERVED_AGENT_NAMES
+    if lowered in _RESERVED_AGENT_NAMES:
+        return True
+    if lowered not in _VALID_AGENT_NAMES:
+        return False
+    try:
+        validate_message_agent(name, role="Agent Mail identity")
+    except ValueError:
+        return False
+    return True
 
 
 def sanitize_agent_name(value: str) -> Optional[str]:
