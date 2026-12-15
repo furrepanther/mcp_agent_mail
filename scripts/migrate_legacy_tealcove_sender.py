@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import sys
 import tempfile
@@ -30,6 +31,12 @@ PROVENANCE_MARKER = (
 )
 EXPECTED_TRANSPORT_PROGRAM = "agent-mail-link"
 EXPECTED_TRANSPORT_MODEL = "bridge-v1"
+EXPECTED_LINK_REASON = "Agent Mail Twin Link cross-system delivery"
+EXPECTED_MISROUTED_FIELDS = (
+    "Work-order assignee/recipient: PurpleCanyon (Datacube)",
+    "Requester/owner: RoseStone (Primus)",
+    "Original Agent Mail transport sender: TealCove",
+)
 
 
 class MigrationError(RuntimeError):
@@ -88,6 +95,114 @@ def _agent_id_references(conn: sqlite3.Connection, agent_id: int) -> list[dict[s
             if count:
                 references.append({"table": table, "column": column, "count": count})
     return references
+
+
+def _expired_transport_links(
+    conn: sqlite3.Connection, *, project_id: int, transport_id: int, recipient_id: int
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Classify only the known expired transport-to-owner link for archival."""
+    if "agent_links" not in _table_names(conn):
+        return [], []
+    required = {
+        "id", "a_project_id", "a_agent_id", "b_project_id", "b_agent_id",
+        "status", "reason", "created_ts", "updated_ts", "expires_ts",
+    }
+    if not required.issubset(_columns(conn, "agent_links")):
+        return [], ["agent_links has an unknown schema; transport references cannot be classified"]
+    rows = list(
+        conn.execute(
+            "SELECT id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts,expires_ts "
+            "FROM agent_links WHERE a_agent_id=? OR b_agent_id=? ORDER BY id",
+            (transport_id, transport_id),
+        )
+    )
+    if not rows:
+        return [], []
+    if len(rows) != 1:
+        return [], [f"expected at most one legacy transport link; found {len(rows)}"]
+    row = dict(rows[0])
+    try:
+        expires = datetime.fromisoformat(str(row["expires_ts"]).replace("Z", "+00:00"))
+        if expires.tzinfo is None:
+            expires = expires.replace(tzinfo=timezone.utc)
+    except (TypeError, ValueError):
+        return [], ["legacy transport link has no parseable expiry; it cannot be archived safely"]
+    exact = (
+        int(row["a_project_id"]) == project_id
+        and int(row["a_agent_id"]) == transport_id
+        and int(row["b_project_id"]) == project_id
+        and int(row["b_agent_id"]) == recipient_id
+        and str(row["status"]) == "approved"
+        and str(row["reason"]) == EXPECTED_LINK_REASON
+        and expires < datetime.now(timezone.utc)
+    )
+    if not exact:
+        return [], ["TealCove is referenced by a link that is not the exact known expired transport approval"]
+    return [row], []
+
+
+def _misrouted_transport_replies(
+    conn: sqlite3.Connection,
+    *,
+    project_id: int,
+    transport_id: int,
+    expected_sender_id: int,
+    new_recipient_id: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Find only structured cross-system work-order replies addressed to TealCove."""
+    if "message_recipients" not in _table_names(conn):
+        return [], []
+    recipient_rows = list(
+        conn.execute(
+            "SELECT mr.message_id,mr.agent_id,mr.kind,mr.read_ts,mr.ack_ts,"
+            "m.project_id,m.sender_id,m.topic,m.subject,m.body_md,m.thread_id "
+            "FROM message_recipients mr JOIN messages m ON m.id=mr.message_id "
+            "WHERE mr.agent_id=? ORDER BY mr.message_id",
+            (transport_id,),
+        )
+    )
+    if not recipient_rows:
+        return [], []
+    remediations: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for row in recipient_rows:
+        body_lines = [line.strip().removeprefix("- ") for line in str(row["body_md"] or "").splitlines()]
+        subject = str(row["subject"] or "")
+        exact = (
+            int(row["project_id"]) == project_id
+            and int(row["sender_id"]) == expected_sender_id
+            and str(row["topic"] or "") == "cross-system"
+            and str(row["kind"]) == "to"
+            and subject.startswith("Re: [work-order:")
+            and re.search(r"\[work-order:RWO-\d{8}T\d{6}Z-[A-Za-z0-9-]+-[A-Fa-f0-9]{6,}\]", subject) is not None
+            and all(body_lines.count(field) == 1 for field in EXPECTED_MISROUTED_FIELDS)
+        )
+        if not exact:
+            errors.append(
+                f"message recipient reference {int(row['message_id'])} is not the exact structured cross-system reply"
+            )
+            continue
+        duplicate = conn.execute(
+            "SELECT 1 FROM message_recipients WHERE message_id=? AND agent_id=?",
+            (int(row["message_id"]), new_recipient_id),
+        ).fetchone()
+        if duplicate:
+            errors.append(f"message {int(row['message_id'])} already has a PurpleCanyon recipient")
+            continue
+        remediations.append(
+            {
+                "message_id": int(row["message_id"]),
+                "from_agent_id": int(row["agent_id"]),
+                "to_agent_id": new_recipient_id,
+                "kind": str(row["kind"]),
+                "read_ts": row["read_ts"],
+                "ack_ts": row["ack_ts"],
+                "thread_id": row["thread_id"],
+                "subject": subject,
+                "body_sha256": hashlib.sha256(str(row["body_md"] or "").encode("utf-8")).hexdigest(),
+            }
+        )
+    return remediations, errors
 
 
 def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -181,6 +296,12 @@ def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
         owner_id = None
     else:
         owner_id = int(owner_rows[0]["id"])
+    recipient_rows = _identity_rows(conn, name=RECIPIENT_NAME, project_id=project_id)
+    if len(recipient_rows) != 1:
+        errors.append(f"expected one PurpleCanyon recipient identity in canonical project; found {len(recipient_rows)}")
+        recipient_id = None
+    else:
+        recipient_id = int(recipient_rows[0]["id"])
 
     metadata_columns = [
         "external_sender_host",
@@ -245,9 +366,34 @@ def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
                 errors.append(f"{remote_identity_conflicts} remote-identity records still name TealCove")
 
     references = _agent_id_references(conn, transport_id)
-    expected_sender_refs = [{"table": "messages", "column": "sender_id", "count": len(messages)}]
-    if references != expected_sender_refs and references:
-        errors.append("TealCove has local agent-ID references beyond its expected message sender rows")
+    link_archives: list[dict[str, Any]] = []
+    recipient_reassignments: list[dict[str, Any]] = []
+    if recipient_id is not None and owner_id is not None:
+        link_archives, link_errors = _expired_transport_links(
+            conn, project_id=project_id, transport_id=transport_id, recipient_id=recipient_id
+        )
+        errors.extend(link_errors)
+        recipient_reassignments, recipient_errors = _misrouted_transport_replies(
+            conn,
+            project_id=project_id,
+            transport_id=transport_id,
+            expected_sender_id=recipient_id,
+            new_recipient_id=owner_id,
+        )
+        errors.extend(recipient_errors)
+    expected_references = [{"table": "messages", "column": "sender_id", "count": len(messages)}]
+    if link_archives:
+        expected_references.append({"table": "agent_links", "column": "a_agent_id", "count": len(link_archives)})
+    if recipient_reassignments:
+        expected_references.append(
+            {"table": "message_recipients", "column": "agent_id", "count": len(recipient_reassignments)}
+        )
+    expected_references.sort(key=lambda item: (item["table"], item["column"]))
+    if references != expected_references:
+        errors.append(
+            "TealCove has unclassified local identity references "
+            f"(observed={references}, classified={expected_references})"
+        )
 
     work_orders = sum("[work-order:" in str(row["subject"] or "") for row in messages)
     unread = int(
@@ -272,6 +418,8 @@ def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
         "recipient_mismatch_count": recipient_mismatches,
         "remote_identity_conflict_count": remote_identity_conflicts,
         "agent_id_references": references,
+        "archived_expired_transport_links": link_archives,
+        "recipient_reassignments": recipient_reassignments,
         "schema_additions": (
             [] if "external_transport_mailbox" in message_columns else ["external_transport_mailbox TEXT"]
         ),
@@ -294,10 +442,6 @@ def _message_body_digest(conn: sqlite3.Connection, message_ids: list[int]) -> st
             body_digest = hashlib.sha256(str(row[1] or "").encode("utf-8")).hexdigest()
             digest.update(f"{int(row[0])}:{body_digest}\n".encode("ascii"))
     return digest.hexdigest()
-
-
-def _identity_reference_conflicts(conn: sqlite3.Connection, transport_id: int) -> list[dict[str, Any]]:
-    return [ref for ref in _agent_id_references(conn, transport_id) if not (ref["table"] == "messages" and ref["column"] == "sender_id")]
 
 
 def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> dict[str, Any]:
@@ -337,7 +481,46 @@ def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> di
                 (project_id, transport_id),
             )
         ]
-        bodies_before = _message_body_digest(conn, message_ids)
+        recipient_reassignments = list(report.get("recipient_reassignments", []))
+        touched_message_ids = sorted(
+            set(message_ids) | {int(item["message_id"]) for item in recipient_reassignments}
+        )
+        bodies_before = _message_body_digest(conn, touched_message_ids)
+        for item in recipient_reassignments:
+            update_recipient = conn.execute(
+                "UPDATE message_recipients SET agent_id=? "
+                "WHERE message_id=? AND agent_id=? AND kind=? AND read_ts IS ? AND ack_ts IS ?",
+                (
+                    int(item["to_agent_id"]),
+                    int(item["message_id"]),
+                    int(item["from_agent_id"]),
+                    item["kind"],
+                    item["read_ts"],
+                    item["ack_ts"],
+                ),
+            )
+            if update_recipient.rowcount != 1:
+                raise MigrationError(
+                    f"updated {update_recipient.rowcount} recipient rows for message {item['message_id']}; expected 1"
+                )
+        archived_links = list(report.get("archived_expired_transport_links", []))
+        for link in archived_links:
+            deletion = conn.execute(
+                "DELETE FROM agent_links WHERE id=? AND a_project_id=? AND a_agent_id=? "
+                "AND b_project_id=? AND b_agent_id=? AND status=? AND reason=? AND expires_ts=?",
+                (
+                    int(link["id"]),
+                    int(link["a_project_id"]),
+                    int(link["a_agent_id"]),
+                    int(link["b_project_id"]),
+                    int(link["b_agent_id"]),
+                    link["status"],
+                    link["reason"],
+                    link["expires_ts"],
+                ),
+            )
+            if deletion.rowcount != 1:
+                raise MigrationError(f"archived {deletion.rowcount} expired link rows; expected 1")
         update = conn.execute(
             "UPDATE messages SET sender_id=?, external_sender_host=coalesce(nullif(external_sender_host,''),?), "
             "external_sender_name=coalesce(nullif(external_sender_name,''),?), "
@@ -348,7 +531,7 @@ def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> di
         )
         if update.rowcount != count:
             raise MigrationError(f"updated {update.rowcount} rows; expected {count}")
-        conflicts = _identity_reference_conflicts(conn, transport_id)
+        conflicts = _agent_id_references(conn, transport_id)
         if conflicts:
             raise MigrationError(f"TealCove still has local identity references after message update: {conflicts}")
         deletion = conn.execute("DELETE FROM agents WHERE id=? AND project_id=?", (transport_id, project_id))
@@ -365,12 +548,29 @@ def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> di
         )
         if remaining or attributed != count:
             raise MigrationError(f"post-update verification failed: remaining_transport_ids={remaining}, attributed={attributed}")
-        bodies_after = _message_body_digest(conn, message_ids)
+        bodies_after = _message_body_digest(conn, touched_message_ids)
         if bodies_after != bodies_before:
-            raise MigrationError("message body integrity changed during sender reattribution")
+            raise MigrationError("message body integrity changed during sender or recipient correction")
+        for item in recipient_reassignments:
+            row = conn.execute(
+                "SELECT agent_id,kind,read_ts,ack_ts FROM message_recipients WHERE message_id=?",
+                (int(item["message_id"]),),
+            ).fetchall()
+            matching = [entry for entry in row if int(entry["agent_id"]) == int(item["to_agent_id"])]
+            if (
+                len(row) != 1
+                or len(matching) != 1
+                or str(matching[0]["kind"]) != item["kind"]
+                or matching[0]["read_ts"] != item["read_ts"]
+                or matching[0]["ack_ts"] != item["ack_ts"]
+            ):
+                raise MigrationError(f"recipient state verification failed for message {item['message_id']}")
         integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check")]
         if integrity != ["ok"]:
             raise MigrationError(f"SQLite integrity check failed before commit: {integrity[:5]}")
+        foreign_key_errors = [tuple(row) for row in conn.execute("PRAGMA foreign_key_check")]
+        if foreign_key_errors:
+            raise MigrationError(f"SQLite foreign-key check failed before commit: {foreign_key_errors[:5]}")
         conn.commit()
         return {
             **report,
@@ -378,6 +578,9 @@ def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> di
             "schema_additions_applied": schema_additions,
             "reattributed_count": count,
             "retired_identity_count": 1,
+            "recipient_reassignment_count": len(recipient_reassignments),
+            "archived_expired_transport_links": archived_links,
+            "recipient_reassignments": recipient_reassignments,
             "body_digest_before": bodies_before,
             "body_digest_after": bodies_after,
             "read_ack_state_changed": False,

@@ -19,6 +19,9 @@ def make_database(
     count: int = 2,
     malformed_index: int | None = None,
     with_transport_column: bool = True,
+    with_legacy_references: bool = False,
+    link_expires_ts: str = "2000-11-30 13:03:57.345801",
+    malformed_reply: bool = False,
 ) -> None:
     conn = sqlite3.connect(path)
     conn.executescript(
@@ -30,7 +33,7 @@ def make_database(
         );
         CREATE TABLE messages(
             id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, sender_id INTEGER NOT NULL,
-            subject TEXT NOT NULL, body_md TEXT NOT NULL, ack_required INTEGER NOT NULL DEFAULT 0,
+            thread_id TEXT, topic TEXT, subject TEXT NOT NULL, body_md TEXT NOT NULL, ack_required INTEGER NOT NULL DEFAULT 0,
             external_sender_host TEXT, external_sender_name TEXT, external_project_key TEXT
         );
         CREATE TABLE message_recipients(
@@ -46,6 +49,25 @@ def make_database(
     )
     if with_transport_column:
         conn.execute("ALTER TABLE messages ADD COLUMN external_transport_mailbox TEXT")
+    if with_legacy_references:
+        conn.executescript(
+            """
+            CREATE TABLE agent_links(
+                id INTEGER PRIMARY KEY, a_project_id INTEGER NOT NULL, a_agent_id INTEGER NOT NULL,
+                b_project_id INTEGER NOT NULL, b_agent_id INTEGER NOT NULL, status TEXT NOT NULL,
+                reason TEXT NOT NULL, created_ts TEXT NOT NULL, updated_ts TEXT NOT NULL, expires_ts TEXT
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO agent_links VALUES (13,1,12,1,10,'approved',?,?,?,?)",
+            (
+                "Agent Mail Twin Link cross-system delivery",
+                "2026-11-23 13:03:57.345801",
+                "2026-11-23 13:03:57.345801",
+                link_expires_ts,
+            ),
+        )
     for index in range(count):
         body = (
             "notice "
@@ -69,6 +91,26 @@ def make_database(
             "INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES (?,?, 'to', NULL, NULL)",
             (100 + index, 10),
         )
+    if with_legacy_references:
+        reply_body = """Status update
+- Work-order assignee/recipient: PurpleCanyon (Datacube)
+- Requester/owner: RoseStone (Primus)
+- Original Agent Mail transport sender: TealCove
+"""
+        if malformed_reply:
+            reply_body = reply_body.replace("RoseStone (Primus)", "OtherAgent (Primus)")
+        conn.execute(
+            "INSERT INTO messages(id,project_id,sender_id,thread_id,topic,subject,body_md,ack_required) "
+            "VALUES (200,1,10,'18125','cross-system',?,?,0)",
+            (
+                "Re: [work-order:RWO-20261205T141459Z-resolve-stalled-memory-fabric-update-041eba] "
+                "Resolve stalled Memory Fabric update and reconcile goal checkpoint",
+                reply_body,
+            ),
+        )
+        conn.execute(
+            "INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES (200,12,'to',NULL,NULL)"
+        )
     conn.commit()
     conn.close()
 
@@ -90,6 +132,70 @@ def test_preflight_is_read_only_and_reports_exact_rows(tmp_path: Path) -> None:
     assert report["unread_recipient_count"] == 2
     assert conn.execute("SELECT count(*) FROM agents WHERE name='TealCove'").fetchone()[0] == 1
     assert conn.execute("SELECT count(*) FROM messages WHERE sender_id=12").fetchone()[0] == 2
+    conn.close()
+
+
+def test_preflight_classifies_only_expired_link_and_structured_misroute(tmp_path: Path) -> None:
+    path = tmp_path / "mail.sqlite3"
+    make_database(path, with_legacy_references=True)
+    conn = connect(path)
+    report = migration.inspect_database(conn)
+    assert report["status"] == "ready"
+    assert report["agent_id_references"] == [
+        {"table": "agent_links", "column": "a_agent_id", "count": 1},
+        {"table": "message_recipients", "column": "agent_id", "count": 1},
+        {"table": "messages", "column": "sender_id", "count": 2},
+    ]
+    assert report["archived_expired_transport_links"][0]["id"] == 13
+    assert report["recipient_reassignments"][0]["message_id"] == 200
+    assert report["recipient_reassignments"][0]["to_agent_id"] == 11
+    assert conn.execute("SELECT agent_id FROM message_recipients WHERE message_id=200").fetchone()[0] == 12
+    assert conn.execute("SELECT count(*) FROM agent_links WHERE id=13").fetchone()[0] == 1
+    conn.close()
+
+
+def test_migration_archives_expired_link_and_corrects_only_exact_reply(tmp_path: Path) -> None:
+    path = tmp_path / "mail.sqlite3"
+    make_database(path, with_legacy_references=True)
+    conn = connect(path)
+    before_reply = conn.execute("SELECT body_md FROM messages WHERE id=200").fetchone()[0]
+    result = migration.migrate_rows(conn, expected_message_count=2)
+    assert result["status"] == "complete"
+    assert result["recipient_reassignment_count"] == 1
+    assert result["archived_expired_transport_links"][0]["id"] == 13
+    assert conn.execute("SELECT count(*) FROM agent_links WHERE id=13").fetchone()[0] == 0
+    assert tuple(conn.execute(
+        "SELECT agent_id,kind,read_ts,ack_ts FROM message_recipients WHERE message_id=200"
+    ).fetchone()) == (11, "to", None, None)
+    assert conn.execute("SELECT body_md FROM messages WHERE id=200").fetchone()[0] == before_reply
+    assert migration._agent_id_references(conn, 12) == []
+    assert [tuple(row) for row in conn.execute("PRAGMA foreign_key_check")] == []
+    conn.close()
+
+
+@pytest.mark.parametrize(
+    ("link_expires_ts", "malformed_reply"),
+    [("2999-11-30 13:03:57.345801", False), ("2000-11-30 13:03:57.345801", True)],
+)
+def test_unexpired_or_unverifiable_legacy_references_block_without_mutation(
+    tmp_path: Path, link_expires_ts: str, malformed_reply: bool
+) -> None:
+    path = tmp_path / "mail.sqlite3"
+    make_database(
+        path,
+        with_legacy_references=True,
+        link_expires_ts=link_expires_ts,
+        malformed_reply=malformed_reply,
+    )
+    conn = connect(path)
+    report = migration.inspect_database(conn)
+    assert report["status"] == "blocked"
+    with pytest.raises(migration.MigrationError, match="preflight failed"):
+        migration.migrate_rows(conn, expected_message_count=2)
+    assert conn.execute("SELECT count(*) FROM agents WHERE id=12").fetchone()[0] == 1
+    assert conn.execute("SELECT count(*) FROM messages WHERE sender_id=12").fetchone()[0] == 2
+    assert conn.execute("SELECT agent_id FROM message_recipients WHERE message_id=200").fetchone()[0] == 12
+    assert conn.execute("SELECT count(*) FROM agent_links WHERE id=13").fetchone()[0] == 1
     conn.close()
 
 
@@ -183,7 +289,7 @@ def test_unrelated_identity_reference_blocks_and_rolls_back(tmp_path: Path) -> N
     make_database(path)
     conn = connect(path)
     conn.execute("INSERT INTO file_reservations(id,agent_id) VALUES (1,12)")
-    with pytest.raises(migration.MigrationError, match="references beyond"):
+    with pytest.raises(migration.MigrationError, match="unclassified local identity references"):
         migration.migrate_rows(conn, expected_message_count=2)
     assert conn.execute("SELECT count(*) FROM agents WHERE id=12").fetchone()[0] == 1
     assert conn.execute("SELECT count(*) FROM messages WHERE sender_id=12").fetchone()[0] == 2
