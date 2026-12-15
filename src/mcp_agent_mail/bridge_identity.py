@@ -162,13 +162,19 @@ def resolve_message_provenance(
     return author, mailbox
 
 
-def validate_local_project(project_key: str, _contract: BridgeContract) -> None:
-    """Reject missing local provenance while allowing project-scoped mailboxes."""
+def validate_local_project(project_key: str, contract: BridgeContract) -> None:
+    """Require the canonical local Agent Mail project before alias lookup."""
     normalized = str(project_key or "").strip()
     if not normalized:
         raise BridgeIdentityError(
             "BRIDGE_LOCAL_PROJECT_REQUIRED",
             "A non-empty local project key is required for bridge delivery.",
+        )
+    if normalized != contract.local_project:
+        raise BridgeIdentityError(
+            "BRIDGE_LOCAL_PROJECT_MISMATCH",
+            f"Local bridge project must be the canonical key {contract.local_project!r}; "
+            f"received {normalized!r}.",
         )
 
 

@@ -13,6 +13,7 @@ Reference: mcp_agent_mail-c2x
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import time
 from pathlib import Path
@@ -319,19 +320,22 @@ class TestLockHealing:
 
     @pytest.mark.asyncio
     async def test_heal_archive_locks_cleans_orphaned_metadata(self, isolated_env):
-        """heal_archive_locks removes metadata files without locks."""
+        """heal_archive_locks removes owner metadata only under the kernel lock."""
         settings = get_settings()
         storage_root = Path(settings.storage.root).expanduser().resolve()
         storage_root.mkdir(parents=True, exist_ok=True)
-
-        # Create orphaned metadata file (no corresponding lock)
-        metadata_path = storage_root / "orphan.lock.owner.json"
+        await ensure_archive_root(settings)
+        lock = AsyncFileLock(storage_root / "orphan.lock")
+        lock._ensure_lock_parent()
+        lock._path.touch()
+        metadata_path = lock._metadata_path
         metadata_path.write_text('{"pid": 99999}')
 
         result = await heal_archive_locks(settings)
 
-        # Metadata should be cleaned up
+        # The idle OS lock is acquired before stale metadata is removed.
         assert str(metadata_path) in result.get("metadata_removed", [])
+        assert lock._path.exists()
 
     @pytest.mark.asyncio
     async def test_heal_archive_locks_handles_missing_root(self, isolated_env, monkeypatch):
@@ -379,18 +383,20 @@ class TestAsyncFileLock:
     """Tests for AsyncFileLock behavior."""
 
     @pytest.mark.asyncio
-    async def test_file_lock_writes_metadata(self, isolated_env):
-        """AsyncFileLock writes owner metadata."""
+    async def test_file_lock_writes_metadata_and_keeps_stable_inode(self, isolated_env):
+        """AsyncFileLock keeps a stable OS lock outside the archive Git repo."""
         settings = get_settings()
         storage_root = Path(settings.storage.root).expanduser().resolve()
         storage_root.mkdir(parents=True, exist_ok=True)
+        await ensure_archive_root(settings)
 
         lock_path = storage_root / "test.lock"
         lock = AsyncFileLock(lock_path)
 
         async with lock:
-            # Metadata file should exist
-            metadata_path = storage_root / "test.lock.owner.json"
+            assert lock._path.exists()
+            assert lock._path.parent == storage_root.parent / f".{storage_root.name}.agent-mail-locks"
+            metadata_path = lock._metadata_path
             assert metadata_path.exists()
 
             import json
@@ -398,32 +404,35 @@ class TestAsyncFileLock:
             assert "pid" in metadata
             assert metadata["pid"] == os.getpid()
 
+        assert lock._path.exists()
+        assert metadata_path.exists()
+
     @pytest.mark.asyncio
     async def test_file_lock_detects_stale_lock(self, isolated_env):
         """AsyncFileLock detects stale locks from dead processes."""
         settings = get_settings()
         storage_root = Path(settings.storage.root).expanduser().resolve()
         storage_root.mkdir(parents=True, exist_ok=True)
+        await ensure_archive_root(settings)
 
         lock_path = storage_root / "stale.lock"
 
-        # Create a stale lock file with a dead PID
-        lock_path.touch()
-        metadata_path = storage_root / "stale.lock.owner.json"
-        import json
-        metadata_path.write_text(json.dumps({
-            "pid": 99999999,  # Non-existent PID
-            "created_ts": time.time() - 1000,  # Old timestamp
-        }))
-
-        # Should be able to acquire despite stale lock
+        # Metadata from a dead process does not represent an active kernel lock.
         lock = AsyncFileLock(lock_path, timeout_seconds=5, stale_timeout_seconds=1)
+        lock._ensure_lock_parent()
+        lock._path.touch()
+        lock._metadata_path.write_text(
+            json.dumps({"pid": 99999999, "created_ts": time.time() - 1000})
+        )
         acquired = False
 
         async with lock:
             acquired = True
 
         assert acquired
+        metadata_path = lock._metadata_path
+        assert lock._path.exists()
+        assert json.loads(metadata_path.read_text())["pid"] == os.getpid()
 
     @pytest.mark.asyncio
     async def test_file_lock_prevents_reentrant_acquisition(self, isolated_env):

@@ -5,13 +5,11 @@ import contextlib
 import json
 import os
 import time
-from pathlib import Path
 
 import pytest
 from fastmcp import Client
 
 from mcp_agent_mail.app import build_mcp_server
-from mcp_agent_mail.config import get_settings
 from mcp_agent_mail.storage import AsyncFileLock
 
 
@@ -118,6 +116,7 @@ async def test_async_file_lock_recovers_stale(tmp_path, monkeypatch):
         current = json.loads(metadata_path.read_text())
         assert current.get("pid") == os.getpid()
 
-    # Metadata should be cleaned up after release
-    assert not metadata_path.exists()
-    assert not lock_path.exists()
+    # Persistent file and metadata are reused; age never removes a live inode.
+    assert lock_path.exists()
+    assert metadata_path.exists()
+    assert json.loads(metadata_path.read_text())["pid"] == os.getpid()

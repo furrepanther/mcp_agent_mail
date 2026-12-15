@@ -9269,6 +9269,11 @@ def build_mcp_server() -> FastMCP:
                     "A non-empty local project key is required; refusing blank-project delivery.",
                     recoverable=False,
                 )
+            try:
+                validate_local_project(local_project_key, configured_contract())
+            except BridgeIdentityError as exc:
+                rejection_code = exc.code
+                raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
             project = await _get_project_by_identifier(local_project_key)
             if isinstance(to, str):
                 to = [to]

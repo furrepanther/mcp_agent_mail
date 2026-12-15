@@ -106,8 +106,8 @@ class TestTryCleanStaleGitLock:
         assert result is False
         assert lock_path.exists()
 
-    def test_removes_stale_lock(self, tmp_path):
-        """Removes lock file older than max_age."""
+    def test_preserves_old_lock_without_owner_proof(self, tmp_path):
+        """Age alone never authorizes deleting a Git index lock."""
         repo_root = tmp_path / "repo"
         repo_root.mkdir()
         (repo_root / ".git").mkdir()
@@ -121,8 +121,8 @@ class TestTryCleanStaleGitLock:
         os.utime(lock_path, (old_time, old_time))
 
         result = _try_clean_stale_git_lock(repo_root, max_age_seconds=300.0)
-        assert result is True
-        assert not lock_path.exists()
+        assert result is False
+        assert lock_path.exists()
 
     def test_handles_missing_git_directory(self, tmp_path):
         """Handles case where .git directory doesn't exist."""
@@ -142,10 +142,9 @@ class TestTryCleanStaleGitLock:
         lock_path = repo_root / ".git" / "index.lock"
         lock_path.touch()
 
-        # Mock stat to raise PermissionError
-        with patch.object(Path, "stat", side_effect=PermissionError("No access")):
+        # An unavailable lock probe is reported and never mutated.
+        with patch.object(Path, "exists", side_effect=PermissionError("No access")):
             result = _try_clean_stale_git_lock(repo_root)
-            # Should return False without raising
             assert result is False
 
 

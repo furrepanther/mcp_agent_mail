@@ -34,7 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, AsyncIterator, Iterable, Sequence, TypeVar, cast
 
-from filelock import SoftFileLock, Timeout
+from filelock import FileLock, Timeout
 from git import Actor, Repo
 from git.objects.tree import Tree
 from PIL import Image
@@ -357,12 +357,46 @@ class ProjectArchive:
 _PROCESS_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
 _PROCESS_LOCK_OWNERS: dict[tuple[int, str], int] = {}
 
+
+def _lock_directory_for_repo(repo_root: Path) -> Path:
+    """Return a stable lock directory beside, never inside, the archive repo."""
+    repo_root = repo_root.expanduser().resolve()
+    return repo_root.parent / f".{repo_root.name}.agent-mail-locks"
+
+
+def _physical_lock_paths(logical_path: Path) -> tuple[Path, Path, Path | None]:
+    """Map archive lock names to persistent OS-lock files outside Git history."""
+    logical = logical_path.expanduser().resolve(strict=False)
+    for parent in (logical.parent, *logical.parent.parents):
+        if (parent / ".git").exists():
+            repo_root = parent.resolve()
+            relative = logical.relative_to(repo_root).as_posix()
+            lock_dir = _lock_directory_for_repo(repo_root)
+            key = hashlib.sha256(f"{repo_root}\0{relative}".encode("utf-8")).hexdigest()
+            lock_path = lock_dir / f"{key}.lock"
+            return lock_path, lock_path.with_name(f"{lock_path.name}.owner.json"), lock_dir
+    return logical, logical.with_name(f"{logical.name}.owner.json"), None
+
+
+def _file_lock_is_held(lock_path: Path) -> bool:
+    """Probe a persistent kernel lock without treating file age as ownership."""
+    if not lock_path.exists():
+        return False
+    probe = FileLock(str(lock_path))
+    try:
+        probe.acquire(timeout=0)
+    except Timeout:
+        return True
+    probe.release()
+    return False
+
 # ---------------------------------------------------------------------------
 # Lock-FD telemetry: track active AsyncFileLock instances for leak detection
 # ---------------------------------------------------------------------------
 _ACTIVE_LOCK_INSTANCES: dict[int, "AsyncFileLock"] = {}  # id(lock) -> lock
 _LOCK_INSTANCES_GUARD = _threading.Lock()
 _LOCK_FD_LEAKED_TOTAL: int = 0  # monotonic counter of detected leaks
+_LOCK_FD_REPORTED_INODES: set[tuple[str, str]] = set()
 
 
 def get_lock_telemetry() -> dict[str, int]:
@@ -375,14 +409,25 @@ def get_lock_telemetry() -> dict[str, int]:
 
 
 def cleanup_leaked_lockfile_fds() -> int:
-    """Scan /proc/self/fd for open FDs pointing to deleted .lock files and close them.
+    """Report deleted lock FDs without closing potentially active locks.
 
-    Returns the number of leaked FDs that were closed.
+    Closing such an FD can release a live kernel lock and permit concurrent
+    archive mutation. The source of leaks must be corrected; process exit or
+    normal lock release closes descriptors safely.
     """
     fd_dir = Path("/proc/self/fd")
     if not fd_dir.exists():
         return 0
-    closed = 0
+    active_fds: set[int] = set()
+    with _LOCK_INSTANCES_GUARD:
+        instances = tuple(_ACTIVE_LOCK_INSTANCES.values())
+    for instance in instances:
+        lock_context = getattr(getattr(instance, "_lock", None), "_context", None)
+        lock_fd = getattr(lock_context, "lock_file_fd", None)
+        if isinstance(lock_fd, int) and lock_fd >= 0:
+            active_fds.add(lock_fd)
+
+    observed: list[tuple[int, str, tuple[str, str]]] = []
     try:
         for entry in fd_dir.iterdir():
             try:
@@ -393,24 +438,31 @@ def cleanup_leaked_lockfile_fds() -> int:
                 target = str(entry.readlink())
             except OSError:
                 continue
-            # Deleted lock files show up as "/path/to/.lock (deleted)"
-            if target.endswith("(deleted)") and ".lock" in target:
-                try:
-                    os.close(fd_num)
-                    closed += 1
-                    _logger.warning(
-                        "lockfile_fd.leaked_closed",
-                        extra={"fd": fd_num, "target": target},
-                    )
-                except OSError:
-                    pass
+            if fd_num in active_fds or not (target.endswith("(deleted)") and ".lock" in target):
+                continue
+            try:
+                fd_info = (fd_dir.parent / "fdinfo" / entry.name).read_text(encoding="utf-8")
+                fields = dict(line.split(":", 1) for line in fd_info.splitlines() if ":" in line)
+                inode_key = (fields.get("mnt_id", "?"), fields.get("ino", "?"))
+            except OSError:
+                inode_key = ("?", entry.name)
+            observed.append((fd_num, target, inode_key))
     except OSError:
         pass
-    if closed:
+    new_observations = []
+    for fd_num, target, inode_key in observed:
+        if inode_key not in _LOCK_FD_REPORTED_INODES:
+            _LOCK_FD_REPORTED_INODES.add(inode_key)
+            new_observations.append((fd_num, target, inode_key))
+    if new_observations:
         global _LOCK_FD_LEAKED_TOTAL
         with _LOCK_INSTANCES_GUARD:
-            _LOCK_FD_LEAKED_TOTAL += closed
-    return closed
+            _LOCK_FD_LEAKED_TOTAL += len(new_observations)
+        _logger.error(
+            "lockfile_fd.deleted_inode_detected",
+            extra={"count": len(new_observations), "sample": new_observations[:5]},
+        )
+    return 0
 
 
 class _LRURepoCache:
@@ -636,9 +688,8 @@ def get_fd_headroom() -> int:
 def proactive_fd_cleanup(*, threshold: int = 100) -> int:
     """Proactively cleanup resources if file descriptor headroom is low.
 
-    Handles two classes of leaked FDs:
-    1. Repo-cache FDs (git Repo objects held too long)
-    2. Lockfile FDs (leaked by AsyncFileLock on release failure / cancellation)
+    Handles repo-cache FDs and reports deleted lock FDs. It never closes an
+    FD that may still own a live inter-process lock.
 
     Args:
         threshold: Minimum headroom required; cleanup runs if below this.
@@ -656,9 +707,9 @@ def proactive_fd_cleanup(*, threshold: int = 100) -> int:
     # Low headroom - force cleanup of ALL evicted repos (bypass grace period)
     freed = _REPO_CACHE._cleanup_evicted(force=True)
 
-    # Clean up leaked lockfile FDs (deleted .lock files still held open)
-    lock_fds_closed = cleanup_leaked_lockfile_fds()
-    freed += lock_fds_closed
+    # Report deleted lock FDs. Closing an unverified descriptor can release a
+    # live lock and permit concurrent archive mutation.
+    cleanup_leaked_lockfile_fds()
 
     # If still low, clear some cached repos too
     new_headroom = get_fd_headroom()
@@ -687,13 +738,14 @@ def get_repo_cache_stats() -> dict[str, int]:
 
 
 class AsyncFileLock:
-    """Async-friendly wrapper around SoftFileLock with metadata tracking and adaptive retries.
+    """Async-friendly wrapper around a kernel-backed FileLock.
 
     Features:
-    - Metadata tracking (.owner.json) enables stale lock detection
+    - Persistent lock inode outside the archive Git worktree
+    - Diagnostic owner metadata, never used to declare a live lock stale
     - Process-level asyncio.Lock prevents re-entrant acquisition
     - Adaptive retry with exponential backoff on acquisition failure
-    - Stale lock cleanup when owner process is dead or lock is too old
+    - Kernel releases lock ownership when a process exits
 
     Adaptive Timeout Strategy:
     - Initial attempt uses short timeout (10% of total)
@@ -711,15 +763,20 @@ class AsyncFileLock:
         stale_timeout_seconds: float = 180.0,
         max_retries: int = 5,
     ) -> None:
-        self._path = Path(path)
-        self._lock = SoftFileLock(str(self._path))
+        self._logical_path = Path(path).expanduser().resolve(strict=False)
+        self._path, self._metadata_path, self._private_lock_dir = _physical_lock_paths(
+            self._logical_path
+        )
+        # Acquire and release run in separate asyncio.to_thread workers. The
+        # default filelock context is thread-local, which makes release see an
+        # empty context and leak the descriptor opened by the acquire worker.
+        self._lock = FileLock(str(self._path), thread_local=False)
         self._timeout = float(timeout_seconds)
         self._stale_timeout = float(max(stale_timeout_seconds, 0.0))
         self._max_retries = max_retries
         self._pid = os.getpid()
-        self._metadata_path = self._path.parent / f"{self._path.name}.owner.json"
         self._held = False
-        self._lock_key = str(self._path.resolve())
+        self._lock_key = str(self._logical_path)
         self._acquisition_start: float | None = None
         self._acquisition_attempts: int = 0
         self._loop_key: tuple[int, str] | None = None
@@ -728,6 +785,31 @@ class AsyncFileLock:
         # Register for telemetry
         with _LOCK_INSTANCES_GUARD:
             _ACTIVE_LOCK_INSTANCES[id(self)] = self
+
+    def _ensure_lock_parent(self) -> None:
+        if self._private_lock_dir is None:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            return
+
+        lock_dir = self._private_lock_dir
+        if lock_dir.is_symlink():
+            raise PermissionError(f"Agent Mail lock directory is a symlink: {lock_dir}")
+        lock_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        info = lock_dir.stat()
+        if not lock_dir.is_dir():
+            raise NotADirectoryError(f"Agent Mail lock path is not a directory: {lock_dir}")
+        if hasattr(os, "geteuid") and info.st_uid != os.geteuid():
+            raise PermissionError(f"Agent Mail lock directory is not owned by this user: {lock_dir}")
+        if info.st_mode & 0o077:
+            raise PermissionError(f"Agent Mail lock directory permissions must be 0700: {lock_dir}")
+
+    def _acquire_blocking(self, timeout: float | None = None) -> None:
+        """Acquire in a worker thread and publish ownership before returning."""
+        if timeout is None:
+            self._lock.acquire()
+        else:
+            self._lock.acquire(timeout=timeout)
+        self._held = True
 
     def __del__(self) -> None:
         guard = globals().get("_LOCK_INSTANCES_GUARD")
@@ -827,6 +909,7 @@ class AsyncFileLock:
         self._process_lock_held = True
         _PROCESS_LOCK_OWNERS[self._loop_key] = current_task_id
         try:
+            await _to_thread(self._ensure_lock_parent)
             total_timeout = self._timeout if self._timeout > 0 else 60.0
             remaining = total_timeout
 
@@ -847,10 +930,9 @@ class AsyncFileLock:
 
                 try:
                     if self._timeout <= 0:
-                        await _to_thread(self._lock.acquire)
+                        await _to_thread(self._acquire_blocking)
                     else:
-                        await _to_thread(self._lock.acquire, per_attempt_timeout)
-                    self._held = True
+                        await _to_thread(self._acquire_blocking, per_attempt_timeout)
                     await _to_thread(self._write_metadata)
 
                     # Log successful acquisition if it took retries
@@ -876,8 +958,7 @@ class AsyncFileLock:
                         if cleaned:
                             # Stale lock was cleaned - try once more with short timeout
                             try:
-                                await _to_thread(self._lock.acquire, 1.0)
-                                self._held = True
+                                await _to_thread(self._acquire_blocking, 1.0)
                                 await _to_thread(self._write_metadata)
                                 _logger.info(
                                     "file_lock.acquired_after_stale_cleanup",
@@ -922,20 +1003,6 @@ class AsyncFileLock:
                     # again as a safety net (idempotent)
                     await _to_thread(self._force_close_fd)
                 self._held = False
-                # Only unlink files if we confirmed the FD is closed (release
-                # succeeded or was force-closed).  This prevents unlinking a
-                # lock path while another process may have legitimately
-                # acquired it in between.
-                for cleanup_coro in (
-                    _to_thread(self._metadata_path.unlink, missing_ok=True),
-                    _to_thread(self._path.unlink, missing_ok=True),
-                ):
-                    task = asyncio.create_task(cleanup_coro)
-                    try:
-                        await asyncio.shield(task)
-                    except BaseException:
-                        with contextlib.suppress(Exception):
-                            await task
 
             if self._loop_key is not None:
                 _PROCESS_LOCK_OWNERS.pop(self._loop_key, None)
@@ -952,71 +1019,43 @@ class AsyncFileLock:
             raise
 
     def _cleanup_if_stale(self) -> bool:
-        """Remove lock and metadata when the lock is stale.
+        """Remove stale owner metadata only while holding the kernel lock.
 
-        A lock is considered stale if EITHER:
-        1. The owning process no longer exists, OR
-        2. The lock age exceeds the stale timeout
-
-        This ensures locks are cleaned up promptly when either condition is met.
+        The kernel releases FileLock ownership when a process exits. File age
+        and missing metadata cannot prove a live owner is hung, so neither may
+        be used to unlink a lock inode.
         """
-        if not self._path.exists():
+        self._ensure_lock_parent()
+        probe = FileLock(str(self._path))
+        try:
+            probe.acquire(timeout=0)
+        except Timeout:
             return False
-        now = time.time()
-        metadata: dict[str, Any] = {}
-        if self._metadata_path.exists():
-            try:
-                metadata = json.loads(self._metadata_path.read_text(encoding="utf-8"))
-            except Exception:
-                metadata = {}
-        pid_val = metadata.get("pid")
-        pid_int: int | None = None
-        if pid_val is not None:
-            with contextlib.suppress(Exception):
-                pid_int = int(pid_val)
-        owner_alive = self._pid_alive(pid_int) if pid_int else False
-        created_ts = metadata.get("created_ts")
-        age = None
-        if isinstance(created_ts, (int, float)):
-            age = now - float(created_ts)
-        else:
-            with contextlib.suppress(Exception):
-                age = now - self._path.stat().st_mtime
-
-        # Lock is stale if EITHER the owner is dead OR the age exceeds timeout
-        # Special case: if stale_timeout is 0, only check owner liveness (ignore age)
-        is_stale = False
-        if not owner_alive:
-            # Owner process is dead - lock is stale regardless of age
-            is_stale = True
-        elif self._stale_timeout > 0 and isinstance(age, (int, float)) and age >= self._stale_timeout:
-            # Lock is too old - stale regardless of owner status
-            # (only if stale_timeout > 0, otherwise age check is disabled)
-            is_stale = True
-
-        if not is_stale:
-            return False
-
-        # Clean up stale lock
-        with contextlib.suppress(Exception):
-            self._path.unlink(missing_ok=True)
-        with contextlib.suppress(Exception):
+        try:
+            if not self._metadata_path.exists():
+                return False
             self._metadata_path.unlink(missing_ok=True)
-        return True
+            return True
+        finally:
+            probe.release()
 
     def _write_metadata(self) -> None:
         payload = {
             "pid": self._pid,
             "created_ts": time.time(),
+            "logical_path": str(self._logical_path),
         }
-        self._metadata_path.write_text(json.dumps(payload), encoding="utf-8")
+        temporary_path = self._metadata_path.with_name(
+            f".{self._metadata_path.name}.{self._pid}.{_threading.get_ident()}.{time.time_ns()}.tmp"
+        )
+        temporary_path.write_text(json.dumps(payload), encoding="utf-8")
+        temporary_path.replace(self._metadata_path)
         return None
 
     async def __aexit__(self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: object) -> None:
         if self._held:
-            # Step 1: Release the lock (closes FD + unlinks lock file internally).
-            # Use _release_strict so that if release() raises, the FD is still
-            # force-closed, preventing the leaked-FD exhaustion bug (#116).
+            # Release the stable kernel lock. Keep its inode in place so all
+            # waiters continue coordinating on the same file.
             release_ok = False
             release_task = asyncio.create_task(_to_thread(self._release_strict))
             try:
@@ -1028,22 +1067,6 @@ class AsyncFileLock:
                 # Last resort: ensure FD is closed even if everything above failed
                 await _to_thread(self._force_close_fd)
 
-            # Step 2: Windows needs a short delay after close before unlink
-            if sys.platform == "win32":
-                await asyncio.sleep(0.01)
-
-            # Step 3: Clean up metadata file.  The lock file itself is already
-            # unlinked by SoftFileLock._release(); we only need to remove the
-            # metadata sidecar.  Redundant unlink of self._path is safe (missing_ok).
-            for cleanup_path in (self._metadata_path, self._path):
-                task = asyncio.create_task(
-                    _to_thread(cleanup_path.unlink, missing_ok=True)
-                )
-                try:
-                    await asyncio.shield(task)
-                except BaseException:
-                    with contextlib.suppress(Exception):
-                        await task
             self._held = False
 
         # Clean up process-level locks
@@ -1134,7 +1157,28 @@ async def archive_write_lock(archive: ProjectArchive, *, timeout_seconds: float 
 T = TypeVar('T')
 
 async def _to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-    return await asyncio.to_thread(func, *args, **kwargs)
+    """Run blocking work without letting cancellation detach it from its owner.
+
+    Cancelling ``asyncio.to_thread`` only cancels the awaiter; the worker thread
+    can continue mutating files after the caller releases its archive lock. Keep
+    the worker attached, drain repeated cancellation requests, then propagate
+    cancellation after the blocking operation reaches a terminal result.
+    """
+    worker = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    was_cancelled = False
+    while not worker.done():
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            was_cancelled = True
+        except BaseException:
+            break
+
+    if was_cancelled:
+        with contextlib.suppress(BaseException):
+            worker.result()
+        raise asyncio.CancelledError
+    return worker.result()
 
 
 def _ensure_str(value: str | bytes) -> str:
@@ -1145,42 +1189,40 @@ def _ensure_str(value: str | bytes) -> str:
 
 
 def collect_lock_status(settings: Settings) -> dict[str, Any]:
-    """Return structured metadata about active archive locks."""
+    """Return kernel-verified lock state and non-authoritative owner metadata."""
 
     root = Path(settings.storage.root).expanduser().resolve()
+    lock_dir = _lock_directory_for_repo(root)
     locks: list[dict[str, Any]] = []
-    summary = {"total": 0, "active": 0, "stale": 0, "metadata_missing": 0}
+    summary = {"total": 0, "active": 0, "stale": 0, "metadata_missing": 0, "unknown": 0}
 
-    if root.exists():
+    if lock_dir.exists():
         now = time.time()
-        for lock_path in sorted(root.rglob("*.lock"), key=lambda p: str(p)):
+        for lock_path in sorted(lock_dir.glob("*.lock"), key=lambda p: str(p)):
             metadata_path = lock_path.parent / f"{lock_path.name}.owner.json"
-            if not lock_path.exists():
-                continue
             metadata_present = metadata_path.exists()
-            if lock_path.name != ".archive.lock" and not metadata_present:
-                continue
-
-            info: dict[str, Any] = {
-                "path": str(lock_path),
-                "metadata_path": str(metadata_path) if metadata_present else None,
-                "status": "held",
-                "metadata_present": metadata_present,
-                "category": "archive" if lock_path.name == ".archive.lock" else "custom",
-            }
-
-            with contextlib.suppress(Exception):
-                stat = lock_path.stat()
-                info["size"] = stat.st_size
-                info["modified_ts"] = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
-
             metadata: dict[str, Any] = {}
             if metadata_present:
                 try:
                     metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
                 except Exception:
                     metadata = {}
-            info["metadata"] = metadata
+
+            info: dict[str, Any] = {
+                "path": str(metadata.get("logical_path") or lock_path),
+                "lock_path": str(lock_path),
+                "metadata_path": str(metadata_path) if metadata_present else None,
+                "metadata_present": metadata_present,
+                "metadata": metadata,
+            }
+
+            try:
+                lock_held = _file_lock_is_held(lock_path)
+            except Exception as exc:
+                lock_held = None
+                info["probe_error"] = type(exc).__name__
+            info["kernel_locked"] = lock_held
+            info["status"] = "held" if lock_held is True else "idle" if lock_held is False else "unknown"
 
             pid_val = metadata.get("pid")
             pid_int: int | None = None
@@ -1198,28 +1240,18 @@ def collect_lock_status(settings: Settings) -> dict[str, Any]:
                 info["created_ts"] = None
                 info["age_seconds"] = None
 
-            stale_threshold = AsyncFileLock(lock_path)._stale_timeout
-            info["stale_timeout_seconds"] = stale_threshold
-            age_val = info.get("age_seconds")
-            # Lock is stale if EITHER the owner is dead OR the age exceeds timeout
-            # Special case: if stale_timeout is 0, only check owner liveness (ignore age)
-            is_stale = False
-            if bool(metadata):
-                if not info["owner_alive"]:
-                    # Owner process is dead - lock is stale
-                    is_stale = True
-                elif stale_threshold > 0 and isinstance(age_val, (int, float)) and age_val >= stale_threshold:
-                    # Lock is too old - stale
-                    # (only if stale_timeout > 0, otherwise age check is disabled)
-                    is_stale = True
-            info["stale_suspected"] = is_stale
+            # Metadata age never defines lock state. A dead PID only identifies
+            # stale metadata after the kernel independently reports the lock idle.
+            stale_metadata = bool(metadata) and lock_held is False and not info["owner_alive"]
+            info["stale_suspected"] = stale_metadata
 
             summary["total"] += 1
-
-            if is_stale:
-                summary["stale"] += 1
-            elif info["owner_alive"]:
+            if lock_held is True:
                 summary["active"] += 1
+            elif lock_held is None:
+                summary["unknown"] += 1
+            if stale_metadata:
+                summary["stale"] += 1
             if not metadata_present:
                 summary["metadata_missing"] += 1
 
@@ -1885,22 +1917,27 @@ def _is_git_index_lock_error(exc: BaseException) -> bool:
 
 
 def _try_clean_stale_git_lock(repo_root: Path, max_age_seconds: float = 300.0) -> bool:
-    """Attempt to remove a stale .git/index.lock file.
+    """Preserve Git's index lock unless its owner is proven safe to remove.
 
-    Returns True if a stale lock was removed, False otherwise.
-    Only removes locks older than max_age_seconds to avoid removing active locks.
+    Git does not publish an owner record that this layer can safely validate.
+    Age alone cannot distinguish a slow live commit from an orphan, so this
+    helper deliberately never unlinks the lock. The caller reports the
+    unresolved Git contention instead of risking index corruption.
     """
     lock_path = repo_root / ".git" / "index.lock"
-    if not lock_path.exists():
-        return False
     try:
-        mtime = lock_path.stat().st_mtime
-        age = time.time() - mtime
-        if age > max_age_seconds:
-            lock_path.unlink(missing_ok=True)
-            return True
-    except Exception:
-        pass
+        if not lock_path.exists():
+            return False
+    except OSError as exc:
+        _logger.warning(
+            "git.index_lock_state_unavailable",
+            extra={"path": str(lock_path), "error_type": type(exc).__name__},
+        )
+        return False
+    _logger.warning(
+        "git.index_lock_preserved",
+        extra={"path": str(lock_path), "reason": "age_does_not_prove_owner_is_dead"},
+    )
     return False
 
 
@@ -2113,7 +2150,7 @@ async def _commit(
 
 
 async def heal_archive_locks(settings: Settings) -> dict[str, Any]:
-    """Scan the archive root for stale lock artifacts and clean them."""
+    """Clear stale owner metadata only while holding each kernel lock."""
 
     root = Path(settings.storage.root).expanduser().resolve()
     await _to_thread(root.mkdir, parents=True, exist_ok=True)
@@ -2125,33 +2162,18 @@ async def heal_archive_locks(settings: Settings) -> dict[str, Any]:
     if not root.exists():
         return summary
 
-    for lock_path_item in sorted(root.rglob("*.lock"), key=str):
-        # rglob returns Path objects at runtime; cast for type checker
-        lock_path = cast(Path, lock_path_item)
+    lock_dir = _lock_directory_for_repo(root)
+    if not lock_dir.exists():
+        return summary
+
+    for lock_path in sorted(lock_dir.glob("*.lock"), key=str):
         summary["locks_scanned"] += 1
         try:
             lock = AsyncFileLock(lock_path, timeout_seconds=0.0, stale_timeout_seconds=0.0)
             removed = await _to_thread(lock._cleanup_if_stale)
             if removed:
-                summary["locks_removed"].append(str(lock_path))
+                summary["metadata_removed"].append(str(lock._metadata_path))
         except FileNotFoundError:
-            continue
-
-    for metadata_path_item in sorted(root.rglob("*.lock.owner.json"), key=str):
-        # rglob returns Path objects at runtime; cast for type checker
-        metadata_path = cast(Path, metadata_path_item)
-        name = metadata_path.name
-        if not name.endswith(".owner.json"):
-            continue
-        lock_candidate = metadata_path.parent / name[: -len(".owner.json")]
-        if lock_candidate.exists():
-            continue
-        try:
-            await _to_thread(metadata_path.unlink)
-            summary["metadata_removed"].append(str(metadata_path))
-        except FileNotFoundError:
-            continue
-        except PermissionError:
             continue
 
     return summary
@@ -3300,9 +3322,12 @@ async def emit_notification_signal(
 
     debounce_key = (project_slug, agent_name)
     last_signal = _SIGNAL_DEBOUNCE.get(debounce_key)
-    if last_signal is not None and time.monotonic() * 1000 - last_signal < settings.notifications.debounce_ms:
-        if signal_path.is_file():
-            return False
+    if (
+        last_signal is not None
+        and time.monotonic() * 1000 - last_signal < settings.notifications.debounce_ms
+        and signal_path.is_file()
+    ):
+        return False
 
     # Prepare signal content
     signal_data: dict[str, Any] = {
