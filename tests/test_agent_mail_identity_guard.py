@@ -68,4 +68,3 @@ async def test_sqlite_identity_triggers_reject_reserved_names_on_insert_and_upda
             )
         with pytest.raises(IntegrityError, match="AGENT_MAIL_RESERVED_IDENTITY"):
             await connection.exec_driver_sql("UPDATE agents SET name='tealcove' WHERE id=?", (agent_id,))
-
