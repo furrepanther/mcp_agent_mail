@@ -5,6 +5,7 @@ import pytest
 from mcp_agent_mail.bridge_identity import (
     BridgeIdentityError,
     configured_contract,
+    validate_agent_registration_name,
     validate_local_project,
     validate_peer_delivery_project,
     validate_peer_project,
@@ -65,3 +66,14 @@ def test_project_validators_reject_blank_keys(validator, code):
         validator("", configured_contract("Datacube"))
 
     assert raised.value.code == code
+
+
+@pytest.mark.parametrize("name", ["TealCove", "AmberGrove", "GreenStone", "SwiftCat"])
+def test_transport_and_retired_aliases_cannot_be_registered(name):
+    with pytest.raises(BridgeIdentityError) as raised:
+        validate_agent_registration_name(name)
+
+    assert raised.value.code in {
+        "BRIDGE_TRANSPORT_IDENTITY_MISUSED",
+        "BRIDGE_RETIRED_IDENTITY",
+    }

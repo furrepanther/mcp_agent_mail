@@ -54,6 +54,7 @@ from .bridge_identity import (
     validate_peer_host,
     validate_peer_project,
     validate_peer_route_project,
+    validate_agent_registration_name,
 )
 from .db import (
     ensure_schema,
@@ -4065,6 +4066,11 @@ async def _generate_unique_agent_name(
     settings: Settings,
     name_hint: Optional[str] = None,
 ) -> str:
+    if name_hint is not None and str(name_hint).strip():
+        try:
+            validate_agent_registration_name(str(name_hint))
+        except BridgeIdentityError as exc:
+            raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
     archive = await ensure_archive(settings, project.slug)
 
     async def available(candidate: str) -> bool:
@@ -4114,6 +4120,10 @@ async def _create_agent_record(
 ) -> Agent:
     if project.id is None:
         raise ValueError("Project must have an id before creating agents.")
+    try:
+        validate_agent_registration_name(name)
+    except BridgeIdentityError as exc:
+        raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
     await ensure_schema()
     async with get_session() as session:
         agent = Agent(
@@ -4141,6 +4151,11 @@ async def _get_or_create_agent(
 ) -> Agent:
     if project.id is None:
         raise ValueError("Project must have an id before creating agents.")
+    if name is not None and str(name).strip():
+        try:
+            validate_agent_registration_name(str(name))
+        except BridgeIdentityError as exc:
+            raise ToolExecutionError(exc.code, str(exc), recoverable=False) from exc
     mode = getattr(settings, "agent_name_enforcement_mode", "coerce").lower()
     explicit_name_used = False
     window_uuid = getattr(settings, "window_identity_uuid", "") or ""

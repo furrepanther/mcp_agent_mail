@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import Column, Index, UniqueConstraint
+from sqlalchemy import Column, ForeignKey, Index, Integer, UniqueConstraint
 from sqlalchemy.types import JSON
 from sqlmodel import Field, SQLModel
 
@@ -194,7 +194,10 @@ class AgentMailBridgeDelivery(SQLModel, table=True):
 
     id: Optional[int] = Field(default=None, primary_key=True)
     bridge_id: str = Field(max_length=128, index=True)
-    local_message_id: Optional[int] = Field(default=None, foreign_key="messages.id", index=True)
+    local_message_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(Integer, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True),
+    )
     source_host: str = Field(max_length=64)
     source_agent: str = Field(max_length=128)
     source_project_key: str = Field(default="", max_length=255)
@@ -241,7 +244,10 @@ class AgentMailOperationalEvent(SQLModel, table=True):
     correlation_id: str = Field(default="", max_length=255)
     actor_agent: str = Field(default="", max_length=128)
     target_agent: str = Field(default="", max_length=128)
-    message_id: Optional[int] = Field(default=None, foreign_key="messages.id", index=True)
+    message_id: Optional[int] = Field(
+        default=None,
+        sa_column=Column(Integer, ForeignKey("messages.id", ondelete="SET NULL"), nullable=True, index=True),
+    )
     status: str = Field(default="active", max_length=16, index=True)
     code: str = Field(max_length=96)
     error_type: str = Field(default="", max_length=128)

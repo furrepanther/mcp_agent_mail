@@ -20,6 +20,8 @@ def make_database(
     malformed_index: int | None = None,
     with_transport_column: bool = True,
     with_legacy_references: bool = False,
+    with_remote_identity: bool = False,
+    remote_identity_project: str | None = "",
     link_expires_ts: str = "2000-11-30 13:03:57.345801",
     malformed_reply: bool = False,
 ) -> None:
@@ -49,6 +51,20 @@ def make_database(
     )
     if with_transport_column:
         conn.execute("ALTER TABLE messages ADD COLUMN external_transport_mailbox TEXT")
+    if with_remote_identity:
+        conn.executescript(
+            """
+            CREATE TABLE agent_mail_remote_identities(
+                id INTEGER PRIMARY KEY, host_key TEXT NOT NULL, agent_name TEXT NOT NULL,
+                remote_project_key TEXT NOT NULL, program TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'discovered'
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO agent_mail_remote_identities(id,host_key,agent_name,remote_project_key) VALUES (1,'Primus','RoseStone',?)",
+            (remote_identity_project,),
+        )
     if with_legacy_references:
         conn.executescript(
             """
@@ -245,6 +261,64 @@ def test_migration_reattributes_without_changing_messages_or_receipts(tmp_path: 
         assert row["external_project_key"] == "/home/antigravity"
         assert row["external_transport_mailbox"] == "TealCove"
     assert conn.execute("SELECT count(*) FROM message_recipients WHERE read_ts IS NULL AND ack_ts IS NULL").fetchone()[0] == 2
+    conn.close()
+
+
+def test_migration_repairs_only_the_known_blank_remote_owner_project(tmp_path: Path) -> None:
+    path = tmp_path / "mail.sqlite3"
+    make_database(path, with_remote_identity=True)
+    conn = connect(path)
+
+    report = migration.inspect_database(conn)
+    assert report["status"] == "ready"
+    assert report["remote_identity_project_updates"] == [
+        {
+            "id": 1,
+            "host_key": "Primus",
+            "agent_name": "RoseStone",
+            "old_project_key": "",
+            "new_project_key": "/home/antigravity",
+        }
+    ]
+    result = migration.migrate_rows(conn, expected_message_count=2)
+    assert result["status"] == "complete"
+    assert result["remote_identity_project_update_count"] == 1
+    assert conn.execute("SELECT remote_project_key FROM agent_mail_remote_identities WHERE id=1").fetchone()[0] == "/home/antigravity"
+    conn.close()
+
+
+def test_conflicting_remote_owner_project_blocks_without_mutation(tmp_path: Path) -> None:
+    path = tmp_path / "mail.sqlite3"
+    make_database(path, with_remote_identity=True, remote_identity_project="/home/other-project")
+    conn = connect(path)
+    report = migration.inspect_database(conn)
+    assert report["status"] == "blocked"
+    assert any("conflicting project key" in item for item in report["errors"])
+    with pytest.raises(migration.MigrationError, match="preflight failed"):
+        migration.migrate_rows(conn, expected_message_count=2)
+    assert conn.execute("SELECT remote_project_key FROM agent_mail_remote_identities WHERE id=1").fetchone()[0] == "/home/other-project"
+    assert conn.execute("SELECT count(*) FROM messages WHERE sender_id=12").fetchone()[0] == 2
+    conn.close()
+
+
+def test_idempotent_repair_updates_remote_project_after_messages_were_migrated(tmp_path: Path) -> None:
+    path = tmp_path / "mail.sqlite3"
+    make_database(path, with_remote_identity=True)
+    conn = connect(path)
+    conn.execute(
+        "UPDATE messages SET sender_id=11,external_sender_host='Primus',external_sender_name='RoseStone',"
+        "external_project_key='/home/antigravity',external_transport_mailbox='TealCove'"
+    )
+    conn.execute("DELETE FROM agents WHERE id=12")
+    conn.commit()
+
+    report = migration.inspect_database(conn)
+    assert report["status"] == "ready"
+    result = migration.migrate_rows(conn, expected_message_count=2)
+    assert result["status"] == "complete"
+    assert result["reattributed_count"] == 0
+    assert result["remote_identity_project_update_count"] == 1
+    assert conn.execute("SELECT remote_project_key FROM agent_mail_remote_identities WHERE id=1").fetchone()[0] == "/home/antigravity"
     conn.close()
 
 

@@ -191,10 +191,25 @@ async def test_legacy_mailbox_sender_requires_authenticated_bridge_ingress(isola
             "project_key": project_key, "agent_name": "PurpleCanyon",
             "registration_token": owner.data["registration_token"], "policy": "open",
         })
+        # Model the pre-migration database: this alias row can exist in old
+        # storage, but current registration must never create it. Drop only
+        # the new insert guard while seeding that historical fixture, then
+        # restore the guard before exercising any runtime path.
         async with get_session() as db:
-            db.add(Agent(project_id=project.data["id"], name="TealCove", program="old relay",
-                         model="test", registration_token="historical-test-mailbox"))
-            await db.commit()
+            await db.execute(text("DROP TRIGGER IF EXISTS agents_reject_reserved_bridge_identity_insert"))
+            try:
+                db.add(Agent(project_id=project.data["id"], name="TealCove", program="old relay",
+                             model="test", registration_token="historical-test-mailbox"))
+                await db.commit()
+            finally:
+                await db.rollback()
+                await db.execute(text("""
+                    CREATE TRIGGER IF NOT EXISTS agents_reject_reserved_bridge_identity_insert
+                    BEFORE INSERT ON agents
+                    WHEN lower(trim(NEW.name)) IN ('tealcove', 'ambergrove', 'greenstone', 'swiftcat')
+                    BEGIN SELECT RAISE(ABORT, 'AGENT_MAIL_RESERVED_IDENTITY'); END
+                """))
+                await db.commit()
 
         # This is the deployed adapter's ordinary-mail payload shape.
         envelope = {"project_key": project_key, "sender_name": "TealCove",
@@ -244,18 +259,29 @@ async def test_legacy_transport_reply_does_not_create_local_delivery(isolated_en
         # This historical row shape exists on Datacube. Its local mailbox and
         # body label lack the authenticated source project required for replies.
         async with get_session() as db:
-            sender = Agent(project_id=project.data["id"], name="TealCove", program="relay", model="test")
-            db.add(sender)
-            await db.flush()
-            original = Message(
-                project_id=sender.project_id, sender_id=sender.id,
-                subject="Legacy handoff", body_md="Cross-system request from Primus agent RoseStone.",
-            )
-            db.add(original)
-            await db.flush()
-            mid = original.id
-            db.add(MessageRecipient(message_id=mid, agent_id=owner.data["id"], kind="to"))
-            await db.commit()
+            await db.execute(text("DROP TRIGGER IF EXISTS agents_reject_reserved_bridge_identity_insert"))
+            try:
+                sender = Agent(project_id=project.data["id"], name="TealCove", program="relay", model="test")
+                db.add(sender)
+                await db.flush()
+                original = Message(
+                    project_id=sender.project_id, sender_id=sender.id,
+                    subject="Legacy handoff", body_md="Cross-system request from Primus agent RoseStone.",
+                )
+                db.add(original)
+                await db.flush()
+                mid = original.id
+                db.add(MessageRecipient(message_id=mid, agent_id=owner.data["id"], kind="to"))
+                await db.commit()
+            finally:
+                await db.rollback()
+                await db.execute(text("""
+                    CREATE TRIGGER IF NOT EXISTS agents_reject_reserved_bridge_identity_insert
+                    BEFORE INSERT ON agents
+                    WHEN lower(trim(NEW.name)) IN ('tealcove', 'ambergrove', 'greenstone', 'swiftcat')
+                    BEGIN SELECT RAISE(ABORT, 'AGENT_MAIL_RESERVED_IDENTITY'); END
+                """))
+                await db.commit()
 
         for addressing in ({}, {"to": ["RoseStone"]}, {"to": ["RoseStone@Primus"]}):
             with pytest.raises(ToolError, match="recorded remote host, sender and project"):
@@ -596,7 +622,7 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
             CREATE TABLE agent_mail_bridge_deliveries (
                 id INTEGER PRIMARY KEY,
                 bridge_id VARCHAR(128) NOT NULL,
-                local_message_id INTEGER,
+                local_message_id INTEGER REFERENCES messages(id),
                 source_host VARCHAR(64) NOT NULL,
                 source_agent VARCHAR(128) NOT NULL,
                 source_project_key VARCHAR(255) NOT NULL DEFAULT '',
@@ -615,8 +641,8 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
                 completed_ts DATETIME
             );
             INSERT INTO agent_mail_bridge_deliveries
-                (bridge_id, source_host, source_agent, dest_host, dest_agent, status, created_ts, updated_ts)
-            VALUES ('legacy-delivery', 'Datacube', 'PurpleCanyon', 'Primus', 'RoseStone',
+                (bridge_id, local_message_id, source_host, source_agent, dest_host, dest_agent, status, created_ts, updated_ts)
+            VALUES ('legacy-delivery', 999, 'Datacube', 'PurpleCanyon', 'Primus', 'RoseStone',
                     'delivered', '2026-01-01 00:00:00', '2026-01-01 00:00:00');
             """
         )
@@ -634,6 +660,14 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
         legacy_notification = (await session.execute(text(
             "SELECT remote_notification_state FROM agent_mail_bridge_deliveries WHERE bridge_id='legacy-delivery'"
         ))).scalar_one()
+        repaired_message_id = (await session.execute(text(
+            "SELECT local_message_id FROM agent_mail_bridge_deliveries WHERE bridge_id='legacy-delivery'"
+        ))).scalar_one()
+        repair_event = (await session.execute(text(
+            "SELECT status, code, occurrences FROM agent_mail_operational_events "
+            "WHERE event_key='db-orphan-message-links-v1'"
+        ))).one()
+        foreign_key_violations = (await session.execute(text("PRAGMA foreign_key_check"))).all()
         triggers = {
             row[0]
             for row in (
@@ -641,7 +675,8 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
                     text(
                         "SELECT name FROM sqlite_master "
                         "WHERE type = 'trigger' "
-                        "AND name IN ('messages_legacy_attestation_immutable', 'messages_attested_immutable')"
+                        "AND name IN ('messages_legacy_attestation_immutable', 'messages_attested_immutable', "
+                        "'agent_mail_message_reference_cleanup')"
                     )
                 )
             ).all()
@@ -660,7 +695,67 @@ async def test_schema_migrates_existing_sqlite_bridge_and_message_tables(isolate
     assert "bridge_protocol_version" in peer_columns
     assert "remote_notification_state" in delivery_columns
     assert legacy_notification == "legacy_unobserved"
-    assert triggers == {"messages_legacy_attestation_immutable", "messages_attested_immutable"}
+    assert repaired_message_id is None
+    assert tuple(repair_event) == ("resolved", "ORPHAN_MESSAGE_LINKS_DETACHED", 1)
+    assert foreign_key_violations == []
+    assert triggers == {
+        "messages_legacy_attestation_immutable",
+        "messages_attested_immutable",
+        "agent_mail_message_reference_cleanup",
+    }
+
+
+@pytest.mark.asyncio
+async def test_message_delete_detaches_delivery_receipt_without_losing_it(isolated_env, monkeypatch):
+    owner, _ = _set_bridge_host(monkeypatch, "Datacube")
+    server = build_mcp_server()
+    async with Client(server) as client:
+        await client.call_tool("ensure_project", {"human_key": "/home/antigravity"})
+        await client.call_tool(
+            "register_agent",
+            {
+                "project_key": "/home/antigravity",
+                "program": "codex",
+                "model": "test",
+                "name": owner,
+            },
+        )
+        sent = await client.call_tool(
+            "send_message",
+            {
+                "project_key": "/home/antigravity",
+                "sender_name": owner,
+                "to": ["RoseStone@Primus"],
+                "subject": "Retention link test",
+                "body_md": "message body remains covered by existing retention behavior",
+                "topic": "cross-system",
+            },
+        )
+        delivery = sent.data["bridge_deliveries"][0]
+        message_id = delivery["local_message_id"]
+
+        async with get_session() as session:
+            await session.execute(
+                text("DELETE FROM message_recipients WHERE message_id = :message_id"),
+                {"message_id": message_id},
+            )
+            await session.execute(text("DELETE FROM messages WHERE id = :message_id"), {"message_id": message_id})
+            await session.commit()
+            retained = (
+                await session.execute(
+                    text(
+                        "SELECT bridge_id, local_message_id, status FROM agent_mail_bridge_deliveries "
+                        "WHERE bridge_id = :bridge_id"
+                    ),
+                    {"bridge_id": delivery["bridge_id"]},
+                )
+            ).one()
+            foreign_key_violations = (await session.execute(text("PRAGMA foreign_key_check"))).all()
+
+        assert retained.bridge_id == delivery["bridge_id"]
+        assert retained.local_message_id is None
+        assert retained.status == "queued"
+        assert foreign_key_violations == []
 
 
 @pytest.mark.asyncio

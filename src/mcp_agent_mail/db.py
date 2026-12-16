@@ -866,6 +866,29 @@ def _setup_fts(connection: Any) -> None:
         "CREATE INDEX IF NOT EXISTS idx_agent_links_status "
         "ON agent_links(status)"
     )
+    # Transport and retired owner aliases are metadata, never local identities.
+    # Keep this at the database boundary so alternate registration callers and
+    # retries cannot recreate the false Agent Mail identities.
+    connection.exec_driver_sql(
+        """
+        CREATE TRIGGER IF NOT EXISTS agents_reject_reserved_bridge_identity_insert
+        BEFORE INSERT ON agents
+        WHEN lower(trim(NEW.name)) IN ('tealcove', 'ambergrove', 'greenstone', 'swiftcat')
+        BEGIN
+            SELECT RAISE(ABORT, 'AGENT_MAIL_RESERVED_IDENTITY');
+        END;
+        """
+    )
+    connection.exec_driver_sql(
+        """
+        CREATE TRIGGER IF NOT EXISTS agents_reject_reserved_bridge_identity_update
+        BEFORE UPDATE OF name ON agents
+        WHEN lower(trim(NEW.name)) IN ('tealcove', 'ambergrove', 'greenstone', 'swiftcat')
+        BEGIN
+            SELECT RAISE(ABORT, 'AGENT_MAIL_RESERVED_IDENTITY');
+        END;
+        """
+    )
     # Schema migrations: add columns that may be missing on older databases.
     # SQLite lacks ADD COLUMN IF NOT EXISTS, so only the known duplicate-column
     # result is accepted; every other migration failure stops schema setup.
@@ -928,6 +951,74 @@ def _setup_fts(connection: Any) -> None:
         "CREATE INDEX IF NOT EXISTS idx_agent_mail_bridge_local_message ON agent_mail_bridge_deliveries (local_message_id)",
     ]:
         connection.exec_driver_sql(index_sql)
+
+    # Message retention and explicit deletes must not destroy bridge receipts,
+    # but their nullable message pointers must not become dangling foreign
+    # keys. Repair legacy rows once and record the repair durably, then enforce
+    # the invariant at the database boundary so every delete path is covered.
+    detached_delivery_links = int(
+        connection.exec_driver_sql(
+            """
+            UPDATE agent_mail_bridge_deliveries
+            SET local_message_id = NULL
+            WHERE local_message_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.id = agent_mail_bridge_deliveries.local_message_id)
+            """
+        ).rowcount
+        or 0
+    )
+    detached_event_links = int(
+        connection.exec_driver_sql(
+            """
+            UPDATE agent_mail_operational_events
+            SET message_id = NULL
+            WHERE message_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM messages WHERE messages.id = agent_mail_operational_events.message_id)
+            """
+        ).rowcount
+        or 0
+    )
+    detached_links = detached_delivery_links + detached_event_links
+    if detached_links:
+        connection.exec_driver_sql(
+            """
+            INSERT INTO agent_mail_operational_events
+                (event_key, event_kind, project_key, correlation_id, actor_agent, target_agent,
+                 message_id, status, code, error_type, occurrences,
+                 first_seen_ts, last_seen_ts, resolved_ts)
+            VALUES
+                ('db-orphan-message-links-v1', 'database_integrity', '/home/antigravity',
+                 'schema-startup-repair', 'system', '', NULL, 'resolved',
+                 'ORPHAN_MESSAGE_LINKS_DETACHED', '', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            ON CONFLICT(event_key) DO UPDATE SET
+                status = 'resolved',
+                occurrences = agent_mail_operational_events.occurrences + excluded.occurrences,
+                last_seen_ts = excluded.last_seen_ts,
+                resolved_ts = excluded.resolved_ts
+            """,
+            (detached_links,),
+        )
+        _logger.warning(
+            "agent_mail.database_orphan_message_links_detached",
+            extra={"delivery_links": detached_delivery_links, "event_links": detached_event_links},
+        )
+
+    connection.exec_driver_sql("DROP TRIGGER IF EXISTS agent_mail_message_reference_cleanup")
+    connection.exec_driver_sql(
+        """
+        CREATE TRIGGER agent_mail_message_reference_cleanup
+        AFTER DELETE ON messages
+        FOR EACH ROW
+        BEGIN
+            UPDATE agent_mail_bridge_deliveries
+            SET local_message_id = NULL
+            WHERE local_message_id = OLD.id;
+            UPDATE agent_mail_operational_events
+            SET message_id = NULL
+            WHERE message_id = OLD.id;
+        END;
+        """
+    )
 
     # Attested messages are append-only. Legacy rows stay mutable so existing
     # history remains usable, but they cannot be retroactively attested: a

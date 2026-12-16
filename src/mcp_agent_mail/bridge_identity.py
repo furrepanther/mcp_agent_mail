@@ -110,6 +110,11 @@ def validate_message_agent(agent_name: str, *, role: str) -> None:
         )
 
 
+def validate_agent_registration_name(agent_name: str) -> None:
+    """Reject retired owners and transport mailboxes at identity creation time."""
+    validate_message_agent(agent_name, role="registered")
+
+
 def validate_transport_mailbox(mailbox: str) -> None:
     normalized = _key(mailbox)
     if not normalized:

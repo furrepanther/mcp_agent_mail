@@ -205,6 +205,74 @@ def _misrouted_transport_replies(
     return remediations, errors
 
 
+def _remote_owner_project_updates(conn: sqlite3.Connection) -> tuple[list[dict[str, Any]], list[str]]:
+    """Classify only the known Primus/RoseStone remote identity project drift."""
+    if "agent_mail_remote_identities" not in _table_names(conn):
+        return [], []
+    required = {"id", "host_key", "agent_name", "remote_project_key"}
+    if not required.issubset(_columns(conn, "agent_mail_remote_identities")):
+        return [], ["remote identity table has an unknown schema; canonical project cannot be verified"]
+    rows = list(
+        conn.execute(
+            "SELECT id,host_key,agent_name,remote_project_key FROM agent_mail_remote_identities "
+            "WHERE lower(host_key)=lower(?) AND lower(agent_name)=lower(?) ORDER BY id",
+            (SOURCE_HOST, AUTHOR_NAME),
+        )
+    )
+    if len(rows) > 1:
+        return [], [f"expected at most one Primus/RoseStone remote identity; found {len(rows)}"]
+    if not rows:
+        return [], []
+    row = rows[0]
+    raw_current = row["remote_project_key"]
+    current = "" if raw_current is None else str(raw_current)
+    if current == CANONICAL_PROJECT:
+        return [], []
+    if not current or current.casefold() == CANONICAL_PROJECT.casefold():
+        return [
+            {
+                "id": int(row["id"]),
+                "host_key": str(row["host_key"]),
+                "agent_name": str(row["agent_name"]),
+                "old_project_key": raw_current,
+                "new_project_key": CANONICAL_PROJECT,
+            }
+        ], []
+    return [], [
+        "Primus/RoseStone remote identity has a conflicting project key; "
+        "only blank or case-drifted canonical-home keys are repairable"
+    ]
+
+
+def _apply_remote_owner_project_updates(
+    conn: sqlite3.Connection, updates: list[dict[str, Any]]
+) -> int:
+    for item in updates:
+        result = conn.execute(
+            "UPDATE agent_mail_remote_identities SET remote_project_key=? "
+            "WHERE id=? AND lower(host_key)=lower(?) AND lower(agent_name)=lower(?) "
+            "AND remote_project_key IS ?",
+            (
+                item["new_project_key"],
+                int(item["id"]),
+                item["host_key"],
+                item["agent_name"],
+                item["old_project_key"],
+            ),
+        )
+        if result.rowcount != 1:
+            raise MigrationError(
+                f"updated {result.rowcount} Primus/RoseStone project rows; expected 1"
+            )
+        verified = conn.execute(
+            "SELECT remote_project_key FROM agent_mail_remote_identities WHERE id=?",
+            (int(item["id"]),),
+        ).fetchone()
+        if verified is None or str(verified[0] or "") != CANONICAL_PROJECT:
+            raise MigrationError("Primus/RoseStone canonical project update did not verify")
+    return len(updates)
+
+
 def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
     """Return a non-mutating, body-free preflight report."""
     conn.row_factory = sqlite3.Row
@@ -242,6 +310,8 @@ def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
             "errors": [f"expected one canonical project row; found {len(projects)}"],
         }
     project_id = int(projects[0][0])
+    remote_project_updates, remote_project_errors = _remote_owner_project_updates(conn)
+    errors.extend(remote_project_errors)
     transport_rows = _identity_rows(conn, name=TRANSPORT_NAME, project_id=project_id)
     all_transport_rows = list(
         conn.execute("SELECT id, project_id, program, model FROM agents WHERE lower(name)=lower(?)", (TRANSPORT_NAME,))
@@ -266,10 +336,19 @@ def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
             ).fetchone()[0]
         )
         if not all_transport_rows and migrated:
+            if errors:
+                return {
+                    "status": "blocked",
+                    "project": CANONICAL_PROJECT,
+                    "message_count": migrated,
+                    "remote_identity_project_updates": remote_project_updates,
+                    "errors": errors,
+                }
             return {
-                "status": "already_migrated",
+                "status": "ready" if remote_project_updates else "already_migrated",
                 "project": CANONICAL_PROJECT,
                 "message_count": migrated,
+                "remote_identity_project_updates": remote_project_updates,
                 "errors": [],
             }
         return {
@@ -420,6 +499,7 @@ def inspect_database(conn: sqlite3.Connection) -> dict[str, Any]:
         "agent_id_references": references,
         "archived_expired_transport_links": link_archives,
         "recipient_reassignments": recipient_reassignments,
+        "remote_identity_project_updates": remote_project_updates,
         "schema_additions": (
             [] if "external_transport_mailbox" in message_columns else ["external_transport_mailbox TEXT"]
         ),
@@ -469,6 +549,23 @@ def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> di
         count = int(report["message_count"])
         if count != expected_message_count:
             raise MigrationError(f"expected {expected_message_count} messages; found {count}")
+        if report.get("transport_identity_id") is None:
+            remote_updates = list(report.get("remote_identity_project_updates", []))
+            updated_remote_rows = _apply_remote_owner_project_updates(conn, remote_updates)
+            integrity = [str(row[0]) for row in conn.execute("PRAGMA integrity_check")]
+            foreign_key_errors = [tuple(row) for row in conn.execute("PRAGMA foreign_key_check")]
+            if integrity != ["ok"] or foreign_key_errors:
+                raise MigrationError("SQLite integrity or foreign-key check failed during remote identity repair")
+            conn.commit()
+            return {
+                **report,
+                "status": "complete",
+                "reattributed_count": 0,
+                "retired_identity_count": 0,
+                "remote_identity_project_update_count": updated_remote_rows,
+                "read_ack_state_changed": False,
+                "backup_required": True,
+            }
         transport_id = int(report["transport_identity_id"])
         owner_id = int(report["author_identity_id"])
         project_id = int(
@@ -538,6 +635,9 @@ def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> di
         if deletion.rowcount != 1:
             raise MigrationError(f"retired {deletion.rowcount} TealCove identity rows; expected 1")
 
+        remote_updates = list(report.get("remote_identity_project_updates", []))
+        updated_remote_rows = _apply_remote_owner_project_updates(conn, remote_updates)
+
         remaining = int(conn.execute("SELECT count(*) FROM agents WHERE lower(name)=lower(?)", (TRANSPORT_NAME,)).fetchone()[0])
         attributed = int(
             conn.execute(
@@ -579,6 +679,7 @@ def migrate_rows(conn: sqlite3.Connection, *, expected_message_count: int) -> di
             "reattributed_count": count,
             "retired_identity_count": 1,
             "recipient_reassignment_count": len(recipient_reassignments),
+            "remote_identity_project_update_count": updated_remote_rows,
             "archived_expired_transport_links": archived_links,
             "recipient_reassignments": recipient_reassignments,
             "body_digest_before": bodies_before,
