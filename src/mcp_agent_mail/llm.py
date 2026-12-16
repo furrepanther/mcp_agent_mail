@@ -13,7 +13,7 @@ import os
 import socket
 from dataclasses import dataclass
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunsplit
 
 import litellm
 import structlog
@@ -24,6 +24,7 @@ from .config import get_settings
 
 _init_lock = asyncio.Lock()
 _initialized: bool = False
+_local_api_base: str | None = None
 _logger = structlog.get_logger(__name__)
 
 
@@ -81,8 +82,53 @@ def _setup_callbacks() -> None:
             litellm.success_callback = callbacks
 
 
+def _validated_local_api_base() -> str:
+    """Resolve and validate the loopback-only OpenAI-compatible endpoint."""
+    configured = [
+        (name, os.environ.get(name, "").strip())
+        for name in ("OPENAI_API_BASE", "OPENAI_BASE_URL")
+    ]
+    configured = [(name, value) for name, value in configured if value]
+    if not configured:
+        raise RuntimeError(
+            "Local inference requires OPENAI_API_BASE or OPENAI_BASE_URL to point to a loopback router."
+        )
+
+    normalized: list[tuple[str, str]] = []
+    for name, value in configured:
+        parsed = urlparse(value)
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid local router port in {name}.") from exc
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise RuntimeError(
+                f"Refusing non-local or credential-bearing {name}; configure a loopback router URL without credentials."
+            )
+        host = (parsed.hostname or "").lower()
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = f"{host}:{port}" if port is not None else host
+        normalized.append(
+            (name, urlunsplit((parsed.scheme.lower(), netloc, parsed.path.rstrip("/"), "", "")))
+        )
+
+    if len({value for _, value in normalized}) > 1:
+        raise RuntimeError(
+            "OPENAI_API_BASE and OPENAI_BASE_URL disagree; configure one matching loopback router URL."
+        )
+    return normalized[0][1]
+
+
 async def _ensure_initialized() -> None:
-    global _initialized
+    global _initialized, _local_api_base
     if _initialized:
         return
     async with _init_lock:
@@ -96,16 +142,7 @@ async def _ensure_initialized() -> None:
         except Exception:
             _logger.debug("litellm.env.bridge_failed")
 
-        base_url = os.environ.get("OPENAI_BASE_URL", "").strip()
-        api_base = os.environ.get("OPENAI_API_BASE", "").strip()
-        if base_url:
-            parsed = urlparse(base_url)
-            if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
-                raise RuntimeError(f"Refusing non-local OpenAI base URL: {base_url}")
-        if api_base and api_base != base_url:
-            parsed = urlparse(api_base)
-            if parsed.scheme not in {"http", "https"} or (parsed.hostname or "").lower() not in {"127.0.0.1", "localhost", "::1"}:
-                raise RuntimeError(f"Refusing non-local OpenAI API base URL: {api_base}")
+        local_api_base = _validated_local_api_base()
 
         # Enable cache globally (in-memory or Redis) using LiteLLM's API
         if settings.llm.cache_enabled:
@@ -132,13 +169,18 @@ async def _ensure_initialized() -> None:
                     litellm.enable_cache(type=LiteLLMCacheType.LOCAL)
 
         _setup_callbacks()
+        _local_api_base = local_api_base
         _initialized = True
 
 
 def _default_model() -> str:
-    """Return the local caller-configured default model, with a stable fallback."""
+    """Return the configured local model, refusing an absent or external default."""
     default_model = get_settings().llm.default_model.strip()
-    return default_model or "gpt-4o-mini"
+    if not default_model:
+        raise RuntimeError("LLM_DEFAULT_MODEL must name a model served by the local router.")
+    if not _is_local_router_model(default_model):
+        raise RuntimeError("LLM_DEFAULT_MODEL must use a local-router model, not an external provider.")
+    return default_model
 
 
 def _provider_prefix(model: str) -> str:
@@ -208,6 +250,9 @@ async def complete_system_user(system: str, user: str, *, model: Optional[str] =
     settings = get_settings()
     use_model = model or settings.llm.default_model
     use_model = _resolve_model_alias(use_model)
+    local_api_base = _local_api_base
+    if not local_api_base:
+        raise RuntimeError("Local inference endpoint was not pinned during initialization.")
     temp = settings.llm.temperature if temperature is None else float(temperature)
     mtoks = settings.llm.max_tokens if max_tokens is None else int(max_tokens)
 
@@ -217,7 +262,13 @@ async def complete_system_user(system: str, user: str, *, model: Optional[str] =
     ]
 
     def _call_completion(m: str) -> Any:
-        return litellm.completion(model=m, messages=messages, temperature=temp, max_tokens=mtoks)
+        return litellm.completion(
+            model=m,
+            messages=messages,
+            temperature=temp,
+            max_tokens=mtoks,
+            api_base=local_api_base,
+        )
 
     resp: Any
     try:

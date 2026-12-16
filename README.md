@@ -2072,8 +2072,9 @@ Common variables you may set:
 | `DATABASE_POOL_TIMEOUT` | `45 (sqlite) / 30 (other)` | Seconds to wait for a pool connection before failing |
 | `GIT_AUTHOR_NAME` | `mcp-agent` | Git commit author name |
 | `GIT_AUTHOR_EMAIL` | `mcp-agent@example.com` | Git commit author email |
-| `LLM_ENABLED` | `true` | Enable LiteLLM for thread summaries and discovery |
-| `LLM_DEFAULT_MODEL` | `gpt-5-mini` | Default LiteLLM model identifier |
+| `LLM_ENABLED` | `false` | Enable LiteLLM for thread summaries and discovery |
+| `LLM_DEFAULT_MODEL` | *(unset)* | Required model served by the local router when LLM features are enabled |
+| `OPENAI_API_BASE` or `OPENAI_BASE_URL` | *(unset)* | Required loopback OpenAI-compatible local router URL; non-local URLs are refused |
 | `LLM_TEMPERATURE` | `0.2` | LLM temperature for text generation |
 | `LLM_MAX_TOKENS` | `512` | Max tokens for LLM completions |
 | `LLM_CACHE_ENABLED` | `true` | Enable LLM response caching |
